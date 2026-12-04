@@ -205,7 +205,6 @@ make test-predict PREDICT_MODEL_ID=model3
 
 ## UI and operational endpoints
 
-- `GET /ui`
 - `GET /ui/tasks`
 - `GET /ui/tasks/{task_id}`
 - `GET /ui/models`

@@ -85,9 +85,6 @@ ml-server/
         ├── forecast/
         │   ├── __init__.py
         │   ├── config.py        ← ModelConfig + load_model_config (MLflow bundle cache_config)
-        │   ├── date.py
-        │   ├── enums.py
-        │   ├── evaluation.py
         │   ├── inference.py
         │   └── model.py         ← загрузка модели (init_model)
         ├── collector/

@@ -31,7 +31,6 @@ def test_model_confidence_is_one_for_clean_input() -> None:
         values=values,
         preds=preds,
         pred_ts=pred_ts,
-        planned_applied_count=0,
     )
 
     assert result["model_confidence"] == 1.0
@@ -50,7 +49,6 @@ def test_model_confidence_degrades_for_not_topical_and_partial_nan_output() -> N
         values=values,
         preds=preds,
         pred_ts=pred_ts,
-        planned_applied_count=0,
     )
 
     assert result["model_confidence"] == 0.5333
@@ -69,7 +67,6 @@ def test_model_confidence_can_drop_to_zero_for_invalid_output() -> None:
         values=values,
         preds=preds,
         pred_ts=pred_ts,
-        planned_applied_count=0,
     )
 
     assert result["message"]

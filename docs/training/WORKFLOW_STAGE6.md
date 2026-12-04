@@ -19,8 +19,6 @@
 
 > **Примечание (CMMS):** Функции `_get_planned_adjustments(...)` и `_apply_planned_adjustments(...)` существуют в коде, но **закомментированы** и не вызываются в активном pipeline. Поле `planned_adjustments_applied` в ответе не формируется.
 
-> **Примечание (health_flag):** Функции `count_input_health(...)` и `evaluate_input_health(...)` существуют в `src/adapters/evaluation.py`, но **не подключены** к активному predict pipeline.
-
 ## 3. Пошаговая логика на уровне кода
 
 ### Шаг 1. Опциональное клиппирование отрицательных значений
