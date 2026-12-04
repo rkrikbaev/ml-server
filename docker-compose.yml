@@ -19,20 +19,25 @@ services:
       - "${PORT:-8030}:8030"
     environment:
       - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/workspace
       - TEST_MODE=true
       - SCADA_STUB_ENABLED=${SCADA_STUB_ENABLED:-false}
       - HISTORICAL_DATA_STUB_ENABLED=${HISTORICAL_DATA_STUB_ENABLED:-false}
       - MLFLOW_TRACKING_URI=http://mlflow:5000
       - MLFLOW_REGISTRY_URI=http://mlflow:5000
+      # The mlflow service is not part of this file for now. Without retries an
+      # unreachable registry fails at once and the cached bundle is used;
+      # with the default retries every request waits for minutes.
+      - MLFLOW_HTTP_REQUEST_MAX_RETRIES=0
       - MLFLOW_DEFAULT_ALIAS=Production
       - MODEL_REGISTRY_CACHE_MAX=3
       - MODEL_REGISTRY_CACHE_DIR=/tmp/local_models_cache
     volumes:
       - "./src:/workspace/server"
+      - "./lib:/workspace/lib"
       - "model_registry_cache:/tmp/local_models_cache"
     depends_on:
       - redis
-      - mlflow
     deploy:
       resources:
         limits:
@@ -60,24 +65,6 @@ services:
     networks:
       - ml
   
-  mlflow:
-    platform: linux/amd64
-    image: ghcr.io/mlflow/mlflow:latest
-    container_name: mlflow
-    restart: unless-stopped
-    # Run the MLflow tracking server explicitly. The upstream image's default
-    # CMD may not start the server (it can default to `python3`), causing the
-    # container to exit with code 0. Provide an explicit command so the
-    # container stays running and serves the UI on the mapped port.
-    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --serve-artifacts --artifacts-destination /mlflow/mlruns --allowed-hosts mlflow,mlflow:5000,localhost,localhost:5050,127.0.0.1,127.0.0.1:5050,host.docker.internal
-    ports:
-      - "${MLFLOW_PORT:-5050}:5000"
-    volumes:
-      - "../local/mlruns:/mlflow/mlruns"
-      - "mlflow_data:/mlflow"
-    networks:
-      - ml
-
   jupyter-notebook-server:
     image: jupyter/scipy-notebook:python-3.11
     container_name: jupyter_notebook_server
@@ -109,7 +96,6 @@ services:
       - "./procedures:/workspace/procedures"
       - "../study:/workspace/study"
     depends_on:
-      - mlflow
       - redis
     tty: true
     stdin_open: true
@@ -123,4 +109,3 @@ networks:
 volumes:
   redis_data:
   model_registry_cache:
-  mlflow_data:

@@ -104,6 +104,7 @@ ML-сервер (далее Runner) обученных моделей предн
 **Монтируемые тома:**
 ```
 ./src                → /workspace/server   (серверный код)
+./lib                → /workspace/lib      (общая библиотека, PYTHONPATH=/workspace)
 /local_models_cache  → /workspace/models   (артефакты моделей)
 ```
 
@@ -501,6 +502,11 @@ project_root/
 
 ### 10.1 Docker Compose (целевая конфигурация)
 
+> **Временно:** в текущем `docker-compose.yml` сервиса `mlflow` нет. Сервер работает только с уже
+> закэшированными бандлами (`MODEL_REGISTRY_CACHE_DIR`); если бандла нет, `/predict` завершается с 503.
+> Для `model-server` задано `MLFLOW_HTTP_REQUEST_MAX_RETRIES=0`, чтобы недоступный реестр не задерживал ответ.
+> Данные MLflow (том `mlflow_data`, `../local/mlruns`) не удалялись.
+
 ```yaml
 services:
   model-server:
@@ -522,6 +528,7 @@ services:
       - "${PORT:-8030}:8030"
     environment:
       - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/workspace
       - TEST_MODE=true
       - SCADA_STUB_ENABLED=${SCADA_STUB_ENABLED:-false}
       - HISTORICAL_DATA_STUB_ENABLED=${HISTORICAL_DATA_STUB_ENABLED:-false}
@@ -532,6 +539,7 @@ services:
       - MODEL_REGISTRY_CACHE_DIR=/tmp/local_models_cache
     volumes:
       - "./src:/workspace/server"
+      - "./lib:/workspace/lib"
       - "model_registry_cache:/tmp/local_models_cache"
     depends_on:
       - redis
