@@ -41,6 +41,8 @@ class ModelConfig(BaseModel):
     sources: Dict[str, Any] = {}
     # Used by lgbm_forecast instead of sources.weather.location.
     weather_points: List[WeatherPoint] = []
+    # Model-specific settings, e.g. ar_order for "ar".
+    model_parameters: Dict[str, Any] = {}
 
     @field_validator("step")
     @classmethod
@@ -261,6 +263,7 @@ def _normalize_sources_config(raw_config: Dict[str, Any]) -> Dict[str, Any]:
         "model_type": raw_config.get("model_type", raw_config.get("type", "prophet")),
         "fallback": raw_config.get("fallback", "none"),
         "weather_points": raw_config.get("weather_points") or [],
+        "model_parameters": raw_config.get("model_parameters") or {},
         "sources": {},
     }
 

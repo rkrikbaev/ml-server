@@ -64,6 +64,7 @@ def predict(
                 "weather_data": weather_data,
                 "temperature_history": temperature_history,
                 "timestamps": timestamps[0].tolist() if hasattr(timestamps[0], "tolist") else timestamps[0],
+                "pred_timestamps": np.asarray(pred_timestamps).tolist(),
             }
         )
         

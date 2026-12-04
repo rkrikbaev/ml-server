@@ -5,7 +5,6 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import json
 import logging
 
-from prophet import Prophet
 
 from adapters.base_interface import BaseModel
 from adapters.adapters import (
@@ -58,8 +57,11 @@ def _resolve_model_dir(model_rel_dirpath: str) -> Path:
 # Model type registry
 # ============================================================================
 # Each type lists the files it looks for in bundle/model (empty: no file needed),
-# how to build the adapter from the file found, and how to build it as a
-# fallback when the primary model cannot be loaded (None: not allowed as fallback).
+# how to build the adapter from the file found and the config's model_parameters,
+# and how to build it as a fallback when the primary model cannot be loaded
+# (None: not allowed as fallback).
+
+Params = Dict[str, Any]
 
 
 def _load_step_boosters(manifest_path: Path) -> dict:
@@ -81,15 +83,15 @@ def _load_step_boosters(manifest_path: Path) -> dict:
     return boosters
 
 
-def _step_booster_loader(adapter_cls: type, model_name: str) -> Callable[[Path], BaseModel]:
-    def load(model_file: Path) -> BaseModel:
+def _step_booster_loader(adapter_cls: type, model_name: str) -> Callable[[Path, Params], BaseModel]:
+    def load(model_file: Path, _params: Params) -> BaseModel:
         model = adapter_cls(model_name=model_name, legacy_model=_load_step_boosters(model_file))
         model.load()
         return model
     return load
 
 
-def _load_lr(model_file: Path) -> BaseModel:
+def _load_lr(model_file: Path, _params: Params) -> BaseModel:
     import joblib
 
     raw = joblib.load(str(model_file))
@@ -100,34 +102,35 @@ def _load_lr(model_file: Path) -> BaseModel:
     return model
 
 
-def _load_lgbm_forecast(model_file: Path) -> BaseModel:
+def _load_lgbm_forecast(model_file: Path, _params: Params) -> BaseModel:
     import joblib
 
     return LGBMForecastAdapter(bundle=joblib.load(str(model_file)))
 
 
-def _load_prophet(model_file: Path) -> BaseModel:
+def _load_prophet(model_file: Path, _params: Params) -> BaseModel:
+    from prophet.serialize import model_from_json
+
     with open(model_file, "r") as f:
-        json.load(f)
-    return ProphetAdapter(model_name="prophet_model")
+        return ProphetAdapter(model_name="prophet_model", fitted_model=model_from_json(f.read()))
 
 
 @dataclass(frozen=True)
 class ModelType:
     files: Tuple[str, ...]
-    load: Callable[[Optional[Path]], BaseModel]
+    load: Callable[[Optional[Path], Params], BaseModel]
     as_fallback: Optional[Callable[[], BaseModel]]
 
 
 MODEL_TYPES: Dict[str, ModelType] = {
     "naive": ModelType(
         (),
-        lambda _: NaiveAdapter(model_name="naive_model", horizon=24),
+        lambda _file, _params: NaiveAdapter(model_name="naive_model", horizon=24),
         lambda: NaiveAdapter(model_name="naive_fallback", horizon=24),
     ),
     "ar": ModelType(
         (),
-        lambda _: ARAdapter(model_name="ar_model"),
+        lambda _file, params: ARAdapter(model_name="ar_model", order=params.get("ar_order")),
         lambda: ARAdapter(model_name="ar_fallback"),
     ),
     "prophet": ModelType(
@@ -188,11 +191,11 @@ def _build_fallback_model(fallback: str) -> Optional[BaseModel]:
     return MODEL_TYPES[fallback].as_fallback()
 
 
-def _load_bundle_model(model_type: str, model_dirpath: Path, fallback: str) -> BaseModel:
+def _load_bundle_model(model_type: str, model_dirpath: Path, fallback: str, params: Params) -> BaseModel:
     """Load a model of the given type from bundle/model, or its fallback."""
     spec = MODEL_TYPES[model_type]
     if not spec.files:
-        return spec.load(None)
+        return spec.load(None, params)
 
     model_file = next(
         (model_dirpath / name for name in spec.files if (model_dirpath / name).is_file()),
@@ -208,7 +211,7 @@ def _load_bundle_model(model_type: str, model_dirpath: Path, fallback: str) -> B
 
     try:
         logger.info("Loading %s model from %s", model_type, model_file)
-        return spec.load(model_file)
+        return spec.load(model_file, params)
     except Exception as exc:
         fallback_model = _build_fallback_model(fallback)
         if fallback_model is None:
@@ -217,35 +220,13 @@ def _load_bundle_model(model_type: str, model_dirpath: Path, fallback: str) -> B
         return fallback_model
 
 
-_ONLINE_PROPHET_SEASONALITY = {
-    2592000000: {"daily_seasonality": False, "weekly_seasonality": False, "yearly_seasonality": True},  # 30 days
-    86400000: {"daily_seasonality": True, "weekly_seasonality": True, "yearly_seasonality": False},  # 1 day
-    3600000: {"daily_seasonality": True, "weekly_seasonality": False, "yearly_seasonality": False},  # 1 hour
-}
-
-
-def _build_online_prophet(step: int) -> BaseModel:
-    """Prophet for the online flow (model_id == 'none'), trained on the request's inputs."""
-    if step not in _ONLINE_PROPHET_SEASONALITY:
-        raise ValueError(f"Online prophet does not support step {step} ms")
-    prophet_model = Prophet(
-        changepoint_prior_scale=0.1,
-        changepoint_range=0.9,
-        growth="flat",
-        n_changepoints=5,
-        seasonality_mode="multiplicative",
-        seasonality_prior_scale=30.0,
-        **_ONLINE_PROPHET_SEASONALITY[step],
-    )
-    return ProphetAdapter(model_name="prophet_new", legacy_model=prophet_model)
-
-
 def init_model(
     model_rel_dirpath: Optional[str],
     step: int,
     use_dynamic_normalization: bool = False,
     fallback: str = "none",
     model_type: Optional[str] = None,
+    model_parameters: Optional[Params] = None,
 ) -> Any:
     """
     Return the adapter for a model directory, from the per-process cache or freshly loaded.
@@ -255,6 +236,7 @@ def init_model(
     :param bool use_dynamic_normalization: Unused, kept for callers.
     :param str fallback: Fallback model type if the primary load fails.
     :param str model_type: One of MODEL_TYPES.
+    :param dict model_parameters: cache_config.json model_parameters (e.g. ar_order).
 
     :raises Exception: If model cannot be loaded and fallback is disabled.
     """
@@ -270,13 +252,15 @@ def init_model(
         logger.info("Model cache LOAD starting for key=%s", cache_key)
 
         if model_rel_dirpath == "none":
-            model = _build_online_prophet(step)
+            # Online flow: Prophet fitted on each request's history.
+            model = ProphetAdapter(model_name="prophet_online")
         else:
             try:
                 model = _load_bundle_model(
                     _normalize_model_type(model_type),
                     _resolve_model_dir(model_rel_dirpath),
                     _normalize_fallback_name(fallback),
+                    dict(model_parameters or {}),
                 )
             except Exception as e:
                 logger.error(f"Error initializing model: {e}")

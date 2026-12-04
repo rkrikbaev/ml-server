@@ -433,7 +433,14 @@ async def logic(
         )
 
         # --- Model initialization ---
-        model = init_model(model_source, step, config.use_dynamic_normalization, config.fallback, config.model_type)
+        model = init_model(
+            model_source,
+            step,
+            config.use_dynamic_normalization,
+            config.fallback,
+            config.model_type,
+            model_parameters=config.model_parameters,
+        )
 
         # --- lgbm_forecast inputs ---
         extra_inputs: Dict[str, Any] = {}

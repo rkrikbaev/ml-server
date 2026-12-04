@@ -205,11 +205,24 @@ mlflow server \
 
 ### 4.4 Поддерживаемые типы моделей
 
-| model_type | Библиотека | Назначение |
-|------------|------------|------------|
-| `prophet` | `prophet` | Временные ряды с сезонностью, праздниками |
-| `xgboost` | `xgboost` | Табличные признаки, короткий горизонт |
-| `lgbm_forecast` | `lightgbm` | Лаги до 168 ч, календарь, температура; рекурсивный часовой прогноз |
+Список типов и файлов задаёт таблица `MODEL_TYPES` в `src/adapters/model.py`; из неё же
+`cache_config.json` берёт допустимые значения `model_type` и `fallback`.
+
+| model_type | Файл в `bundle/model/` | Как строится прогноз |
+|------------|------------------------|----------------------|
+| `prophet` | `prophet_model.json` (`prophet.serialize.model_to_json`; старое имя `model.prophet.json`) | Обученная модель предсказывает на метках прогноза, `ds` — наивное UTC-время, как при обучении |
+| `xgb` | `xgb_model.json` (манифест `{"steps": [...]}`) + бустеры шагов | Один бустер на шаг; признаки — лаги + 4 циклических |
+| `solar`, `wind` | как у `xgb` | То же, с признаками погоды |
+| `lr` | `lr_model.pkl` (estimator или `{шаг: estimator}`) | Признаки как у `xgb` |
+| `ar` | не нужен | Авторегрессия порядка `model_parameters.ar_order` (по умолчанию 24) подбирается МНК на истории запроса, прогноз рекурсивный. Нужно ≥ 3×порядок точек истории без NaN |
+| `naive` | не нужен | Повтор истории |
+| `lgbm_forecast` | `lgbm_model.pkl` | См. §4.4.1 |
+
+- `model_parameters` (объект в `cache_config.json`) — настройки конкретного типа; сейчас читается `ar_order`.
+- Онлайн-режим (`model_id = none`) и `fallback: prophet`: Prophet обучается заново на истории
+  каждого запроса (сезонность выбирается по `step`) и предсказывает на метках прогноза.
+- Если файла нет или он не загружается, используется `fallback`; при `fallback: none` запрос
+  завершается ошибкой.
 
 #### 4.4.1 `lgbm_forecast`
 
@@ -447,7 +460,7 @@ RZ_API_URL=http://external-datasource.example.com
   "output_range": 36,
   "model_type": "prophet",
   "fallback": "none",
-  "config": {},
+  "model_parameters": {},
   "sources": {
     "historical_data": {
       "type": "historical_data",
