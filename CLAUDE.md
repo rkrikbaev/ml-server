@@ -87,7 +87,7 @@ Client → GET /tasks/{task_id}  [polls until result ready]
 | `src/adapters/provider.py` | `ModelProvider` — MLflow bundle download & local cache |
 | `src/adapters/model.py` | `init_model()` — adapter instantiation + single-entry cache |
 | `src/adapters/inference.py` | `predict()` — delegates to adapter's `BaseModel.predict()` |
-| `src/adapters/adapters.py` | `ARAdapter`, `ProphetAdapter`, `XGBoostAdapter`, `NaiveAdapter` |
+| `src/adapters/adapters.py` | `ARAdapter`, `ProphetAdapter`, `XGBoostAdapter`, `NaiveAdapter`, `LGBMForecastAdapter` |
 | `src/adapters/base_interface.py` | `BaseModel`, `PredictionInput`, `PredictionOutput` contracts |
 
 ### Model resolution (MLflow → local cache)
@@ -108,7 +108,7 @@ On MLflow unavailability, the most recently cached bundle for that `model_id`+`s
 
 - `step` (seconds) — time resolution
 - `input_range` / `output_range` — history lookback / forecast horizon (in steps)
-- `model_type` — one of `prophet`, `xgb`, `ar`, `naive`
+- `model_type` — one of `prophet`, `xgb`, `ar`, `naive`, `lgbm_forecast`
 - `fallback` — fallback adapter on load failure
 - `sources` — dict of data sources; `_get_source()` resolves by name or `type` field
 
@@ -195,4 +195,4 @@ Note: the `output` array is `[timestamp_ms, value, null]` — the third element 
 - On MLflow unavailability, `ModelProvider` falls back to the most recently cached bundle for that `model_id`+`selector`. `bundle_path=None` in `SyncResult` means no bundle available → worker returns 503.
 - `/workspace/models` is NOT a fallback for offline predictions (only used by legacy `load_model_config` path when no bundle is passed).
 - CMMS planned-adjustment code exists but is commented out — do not activate without an explicit task.
-- Supported `model_type` values: `prophet`, `xgb`, `ar`, `naive`. Supported `fallback` values: same set plus `none`.
+- Supported `model_type` values: `prophet`, `xgb`, `ar`, `naive`, `lgbm_forecast`. Supported `fallback` values: `prophet`, `xgb`, `ar`, `naive`, `none`. `lgbm_forecast` specifics (own horizon timestamps, `temperature` source) are in `docs/MAIN INSTRUCTION.md` §4.4.1.

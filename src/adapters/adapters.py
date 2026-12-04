@@ -19,6 +19,7 @@ import pandas as pd
 import numpy as np
 
 from adapters.base_interface import BaseModel, PredictionInput, PredictionOutput
+from adapters.lgbm_features import MAX_LOOKBACK, make_features
 
 logger = logging.getLogger(__name__)
 
@@ -1110,6 +1111,161 @@ class WindAdapter(BaseModel):
     def train(self, train_data: List[float], timestamps: Optional[List[str]] = None) -> None:
         """Wind models are trained offline in notebooks; this is a no-op."""
         logger.info("WindAdapter: training is offline-only (%d pts provided)", len(train_data))
+
+
+class LGBMForecastAdapter(BaseModel):
+    """
+    Адаптер модели ``lgbm_forecast`` (пайплайн ``lgbm_forecast/src/pipeline.py``).
+
+    Файл ``bundle/model/lgbm_model.pkl`` — pickle-словарь ``{"model", "features"}``
+    с опциональным ключом ``timezone`` (по умолчанию ``Asia/Qyzylorda``).
+
+    Модель одношаговая и использует ``lag_1h``, поэтому горизонт строится
+    рекурсивно: прогноз часа t попадает в историю для часа t+1. Прогнозируются
+    часы после последнего наблюдения, их метки возвращаются в
+    ``PredictionOutput.metadata["timestamps"]``.
+
+    Температура: наблюдения из ``metadata["temperature_history"]`` (пары
+    ``[timestamp_ms, value]``), для остальных часов ``metadata["weather_data"]``.
+    Модель обучена на строках без пропусков, поэтому NaN в признаках — ошибка.
+    """
+
+    DEFAULT_TIMEZONE = "Asia/Qyzylorda"
+    STEP_MS = 3_600_000
+    # Same limit as the temperature interpolation in the training pipeline.
+    MAX_TEMPERATURE_GAP = 5
+
+    def __init__(self, bundle: Dict[str, Any], model_name: str = "lgbm_forecast_model"):
+        super().__init__(model_name)
+        if not isinstance(bundle, dict) or "model" not in bundle or not bundle.get("features"):
+            raise ValueError("lgbm_forecast bundle must be a dict with 'model' and 'features'")
+
+        self.model = bundle["model"]
+        self.feature_names: List[str] = list(bundle["features"])
+        self.timezone = str(bundle.get("timezone") or self.DEFAULT_TIMEZONE)
+
+        # Several worker processes share the host; keep each prediction single-threaded.
+        if hasattr(self.model, "set_params"):
+            self.model.set_params(n_jobs=1)
+
+        # Fail at load time if the model expects features the server cannot build.
+        probe = make_features(pd.DataFrame({
+            "datetime": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "y": [0.0, 0.0],
+            "temp": [0.0, 0.0],
+        }))
+        unknown = sorted(set(self.feature_names) - set(probe.columns))
+        if unknown:
+            raise ValueError(f"lgbm_forecast bundle uses unsupported features: {unknown}")
+
+    def load(self) -> None:
+        """The bundle is loaded by init_model before the adapter is created."""
+
+    @staticmethod
+    def _forecast_temperature(weather_data: Any) -> Dict[int, float]:
+        """
+        Map hour start (epoch ms) to forecast temperature.
+
+        Entries are matched by their ``time``/``timestamp``/``datetime`` field
+        (naive values are read as UTC). An entry without one is taken to be
+        hour ``i`` counting from the current hour.
+        """
+        hourly = weather_data.get("hourly") if isinstance(weather_data, dict) else None
+        if not isinstance(hourly, list):
+            return {}
+
+        current_hour = pd.Timestamp.now(tz="UTC").floor("h")
+        result: Dict[int, float] = {}
+        for index, entry in enumerate(hourly):
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("temperature", entry.get("temperature_2m"))
+            if value is None:
+                continue
+
+            raw_time = entry.get("time") or entry.get("timestamp") or entry.get("datetime")
+            if raw_time is None:
+                moment = current_hour + pd.Timedelta(hours=index)
+            elif isinstance(raw_time, (int, float)):
+                unit = "ms" if raw_time > 1e11 else "s"
+                moment = pd.to_datetime(raw_time, unit=unit, utc=True)
+            else:
+                moment = pd.to_datetime(raw_time, utc=True)
+
+            result[int(moment.floor("h").timestamp() * 1000)] = float(value)
+
+        return result
+
+    def _temperature_series(self, grid: np.ndarray, metadata: Dict[str, Any]) -> np.ndarray:
+        """Temperature for every grid hour; observations override the forecast."""
+        by_hour = self._forecast_temperature(metadata.get("weather_data"))
+        for ts, value in metadata.get("temperature_history") or []:
+            if value is not None and not np.isnan(value):
+                by_hour[int(ts)] = float(value)
+
+        series = pd.Series([by_hour.get(int(ts), np.nan) for ts in grid], dtype=float)
+        return series.interpolate(limit=self.MAX_TEMPERATURE_GAP, limit_area="inside").to_numpy()
+
+    def predict(self, input_data: PredictionInput) -> PredictionOutput:
+        """Forecast ``output_range`` hours following the last observation."""
+        self.validate_input(input_data)
+        metadata = input_data.metadata or {}
+        step_ms = int(metadata.get("step", self.STEP_MS))
+        if step_ms != self.STEP_MS:
+            raise ValueError(f"lgbm_forecast supports only hourly step, got {step_ms} ms")
+        output_range = int(metadata.get("output_range", 24))
+
+        values = np.asarray(input_data.features, dtype=float).reshape(-1)
+        timestamps = metadata.get("timestamps")
+        if timestamps is None or len(timestamps) != len(values):
+            raise ValueError("lgbm_forecast requires one timestamp per history value")
+
+        history = pd.Series(values, index=np.asarray(timestamps, dtype=np.int64))
+        history = history[~history.index.duplicated(keep="last")].sort_index()
+
+        # Trailing gaps are not observations; they get forecast like any other hour.
+        last_valid = history.last_valid_index()
+        if last_valid is None:
+            raise ValueError("lgbm_forecast: history contains no observations")
+        history = history.loc[history.first_valid_index():last_valid]
+
+        # Lags are positional, so the history must be a gap-free hourly grid.
+        history = history.reindex(
+            np.arange(history.index[0], history.index[-1] + step_ms, step_ms, dtype=np.int64)
+        ).interpolate(limit_area="inside")
+        if len(history) < MAX_LOOKBACK:
+            raise ValueError(
+                f"lgbm_forecast needs at least {MAX_LOOKBACK} hours of history, "
+                f"got {len(history)}; increase input_range"
+            )
+
+        targets = history.index[-1] + step_ms * np.arange(1, output_range + 1, dtype=np.int64)
+        grid = np.concatenate([history.index.to_numpy(dtype=np.int64), targets])
+
+        frame = pd.DataFrame({
+            "datetime": pd.to_datetime(grid, unit="ms", utc=True)
+            .tz_convert(self.timezone)
+            .tz_localize(None),
+            "y": np.concatenate([history.to_numpy(dtype=float), np.full(output_range, np.nan)]),
+            "temp": self._temperature_series(grid, metadata),
+        })
+
+        y_column = frame.columns.get_loc("y")
+        for position in range(len(history), len(frame)):
+            window = frame.iloc[position - MAX_LOOKBACK:position + 1]
+            row = make_features(window)[self.feature_names].iloc[[-1]]
+            missing = row.columns[row.isna().iloc[0]].tolist()
+            if missing:
+                raise ValueError(
+                    f"lgbm_forecast: features {missing} are empty for hour {int(grid[position])}; "
+                    "check history and temperature coverage"
+                )
+            frame.iloc[position, y_column] = float(self.model.predict(row)[0])
+
+        return PredictionOutput(
+            predictions=frame["y"].iloc[len(history):].tolist(),
+            metadata={"model_type": "lgbm_forecast", "timestamps": targets.tolist()},
+        )
 
 
 class NaiveAdapter(BaseModel):

@@ -78,6 +78,7 @@ def predict(
     online: bool,
     df_rz_melt: Optional[pd.DataFrame] = None,
     weather_data: Optional[Dict[str, Any]] = None,
+    temperature_history: Optional[List[Any]] = None,
 ) -> Tuple[Any]:
     """
     Run model prediction using base model interface.
@@ -90,6 +91,8 @@ def predict(
     :param bool online: Whether to use online mode.
     :param Optional[pd.DataFrame] df_rz_melt: Optional RZ data for merging.
     :param Optional[Dict[str, Any]] weather_data: Optional weather payload.
+    :param Optional[List[Any]] temperature_history: Optional observed
+        ``[timestamp_ms, value]`` pairs.
 
     :return: 3 parameters: forecast, timestamps, and distribution-match flag
     :rtype: Tuple[np.ndarray, np.ndarray, bool]
@@ -111,6 +114,7 @@ def predict(
                 "online": online,
                 "rz_data": df_rz_melt is not None,
                 "weather_data": weather_data,
+                "temperature_history": temperature_history,
                 "timestamps": timestamps[0].tolist() if hasattr(timestamps[0], "tolist") else timestamps[0],
             }
         )
@@ -127,6 +131,10 @@ def predict(
         model_type = None
         if prediction_output.metadata:
             model_type = prediction_output.metadata.get("model_type")
+            # An adapter may define its own horizon timestamps (lgbm_forecast).
+            own_timestamps = prediction_output.metadata.get("timestamps")
+            if own_timestamps is not None:
+                pred_timestamps = np.asarray(own_timestamps, dtype=np.int64)
         logger.info(f"Prediction successful: {len(y_pred)} values, model_type={model_type or type(model).__name__}")
         
         return y_pred, pred_timestamps, is_matching

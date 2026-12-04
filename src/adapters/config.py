@@ -9,10 +9,18 @@ import tempfile
 
 from mlflow.tracking import MlflowClient
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 logger = logging.getLogger(__name__)
+
+
+class WeatherPoint(BaseModel):
+    """One location of the region-weighted temperature."""
+
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    weight: float = Field(gt=0)
 
 
 class ModelConfig(BaseModel):
@@ -29,6 +37,8 @@ class ModelConfig(BaseModel):
     model_type: str = "prophet"
     fallback: str = "none"
     sources: Dict[str, Any] = {}
+    # Used by lgbm_forecast instead of sources.weather.location.
+    weather_points: List[WeatherPoint] = []
 
     @field_validator("step")
     @classmethod
@@ -72,7 +82,7 @@ class ModelConfig(BaseModel):
     @field_validator("model_type")
     @classmethod
     def check_model_type(cls, v: str) -> str:
-        allowed = {"xgb", "prophet", "naive", "ar", "solar", "wind"}
+        allowed = {"xgb", "prophet", "naive", "ar", "solar", "wind", "lgbm_forecast"}
         normalized = str(v).strip().lower()
         if normalized not in allowed:
             raise ValueError(f"'model_type' must be one of: {', '.join(sorted(allowed))}")
@@ -124,6 +134,28 @@ class ModelConfig(BaseModel):
     @property
     def historical_data_request_overrides(self) -> Optional[Dict[str, Any]]:
         source = self._get_source("historical_data", "historical", "scada")
+        request = source.get("request") if isinstance(source.get("request"), dict) else {}
+        overrides = {key: value for key, value in request.items() if key not in {"archive", "archives"}}
+        return overrides or None
+
+    @property
+    def temperature_url(self) -> Optional[str]:
+        source = self._get_source("temperature")
+        value = source.get("url")
+        return str(value) if value not in (None, "") else None
+
+    @property
+    def temperature_archives(self) -> List[str]:
+        source = self._get_source("temperature")
+        request = source.get("request") if isinstance(source.get("request"), dict) else {}
+        archives = request.get("archive") or request.get("archives") or []
+        if not isinstance(archives, list):
+            archives = [archives]
+        return [str(item) for item in archives if item not in (None, "")]
+
+    @property
+    def temperature_request_overrides(self) -> Optional[Dict[str, Any]]:
+        source = self._get_source("temperature")
         request = source.get("request") if isinstance(source.get("request"), dict) else {}
         overrides = {key: value for key, value in request.items() if key not in {"archive", "archives"}}
         return overrides or None
@@ -226,6 +258,7 @@ def _normalize_sources_config(raw_config: Dict[str, Any]) -> Dict[str, Any]:
         "output_range": raw_config.get("output_range", 24),
         "model_type": raw_config.get("model_type", raw_config.get("type", "prophet")),
         "fallback": raw_config.get("fallback", "none"),
+        "weather_points": raw_config.get("weather_points") or [],
         "sources": {},
     }
 

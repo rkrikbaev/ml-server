@@ -7,7 +7,16 @@ from prophet import Prophet
 from pathlib import Path
 
 from adapters.base_interface import BaseModel
-from adapters.adapters import ARAdapter, LinearRegressionAdapter, NaiveAdapter, ProphetAdapter, SolarAdapter, WindAdapter, XGBoostAdapter
+from adapters.adapters import (
+    ARAdapter,
+    LGBMForecastAdapter,
+    LinearRegressionAdapter,
+    NaiveAdapter,
+    ProphetAdapter,
+    SolarAdapter,
+    WindAdapter,
+    XGBoostAdapter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +62,7 @@ def _normalize_model_type(model_type: Optional[str]) -> str:
     normalized = str(model_type or "").strip().lower()
     if normalized in {"", "null"}:
         raise ValueError("model_type must be provided in model config")
-    if normalized in {"xgb", "prophet", "naive", "ar", "solar", "wind", "lr"}:
+    if normalized in {"xgb", "prophet", "naive", "ar", "solar", "wind", "lr", "lgbm_forecast"}:
         return normalized
     raise ValueError(f"Unsupported model_type: {model_type}")
 
@@ -413,6 +422,44 @@ def init_model(
                                 raise
                             logger.error(
                                 "Failed to load LR model: %s; using configured fallback '%s'",
+                                exc,
+                                fallback,
+                            )
+                            model = fallback_model
+
+                elif model_type == "lgbm_forecast":
+                    logger.info("Loading lgbm_forecast model from %s", model_dirpath)
+                    model_filepath = model_dirpath / "lgbm_model.pkl"
+
+                    if not model_filepath.is_file():
+                        fallback_model = _build_fallback_model(fallback)
+                        if fallback_model is None:
+                            raise FileNotFoundError(
+                                f"lgbm_forecast model file not found and fallback disabled: {model_filepath}"
+                            )
+                        logger.warning(
+                            "lgbm_forecast model file not found: %s; using configured fallback '%s'",
+                            model_filepath,
+                            fallback,
+                        )
+                        model = fallback_model
+                    else:
+                        try:
+                            import joblib
+
+                            model = LGBMForecastAdapter(bundle=joblib.load(str(model_filepath)))
+                            logger.info(
+                                "lgbm_forecast model loaded: features=%d timezone=%s",
+                                len(model.feature_names),
+                                model.timezone,
+                            )
+
+                        except Exception as exc:
+                            fallback_model = _build_fallback_model(fallback)
+                            if fallback_model is None:
+                                raise
+                            logger.error(
+                                "Failed to load lgbm_forecast model: %s; using configured fallback '%s'",
                                 exc,
                                 fallback,
                             )
