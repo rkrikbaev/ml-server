@@ -13,9 +13,10 @@ from typing import List
 import numpy as np
 import pytest
 
-from api.data_quality.models import AssessRequest, ScoringWeights
-from api.data_quality.pipeline import (
+from lib.pipeline import (
+    AssessRequest,
     DataQualityPipeline,
+    ScoringWeights,
     _compute_score,
     _find_nan_runs,
     _step1_chronological,

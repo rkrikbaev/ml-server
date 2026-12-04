@@ -1,4 +1,4 @@
-# lib/
+# src/lib/
 
 Standalone Python modules used by both the ml-server FastAPI application and
 standalone Jupyter notebooks.  No FastAPI or TaskIQ dependencies — only
@@ -44,6 +44,6 @@ print(result.metrics_scoring.overall_quality_score)
 ```
 
 **Consumed by:**
-- `src/api/data_quality/models.py` — re-exports Pydantic schemas
-- `src/api/data_quality/pipeline.py` — re-exports pipeline classes/functions
+- `src/api/data_quality/router.py` — `POST /data-quality/assess`
+- `src/api/broker/tasks/predict.py` — data quality check during a forecast
 - `procedures/workflow/DATA_QUALITY_STANDALONE.ipynb` — imports directly for notebook use

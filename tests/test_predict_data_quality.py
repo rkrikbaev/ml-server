@@ -45,9 +45,9 @@ sys.modules["adapters"] = _adapters_stub
 for _mod in ("api.collector.historical_client", "taskiq_redis"):
     sys.modules.setdefault(_mod, types.ModuleType(_mod))
 
-# Add repo root so `lib.pipeline` resolves
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+# Add src so `lib.pipeline` resolves
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 _spec = importlib.util.spec_from_file_location(
     "predict_module",

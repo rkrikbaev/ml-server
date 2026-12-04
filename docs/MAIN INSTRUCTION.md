@@ -103,8 +103,7 @@ ML-сервер (далее Runner) обученных моделей предн
 
 **Монтируемые тома:**
 ```
-./src                → /workspace/server   (серверный код)
-./lib                → /workspace/lib      (общая библиотека, PYTHONPATH=/workspace)
+./src                → /workspace/server   (серверный код; общая библиотека в src/lib)
 /local_models_cache  → /workspace/models   (артефакты моделей)
 ```
 
@@ -553,7 +552,6 @@ services:
       - "${PORT:-8030}:8030"
     environment:
       - PYTHONUNBUFFERED=1
-      - PYTHONPATH=/workspace
       - TEST_MODE=true
       - SCADA_STUB_ENABLED=${SCADA_STUB_ENABLED:-false}
       - HISTORICAL_DATA_STUB_ENABLED=${HISTORICAL_DATA_STUB_ENABLED:-false}
@@ -564,7 +562,6 @@ services:
       - MODEL_REGISTRY_CACHE_DIR=/tmp/local_models_cache
     volumes:
       - "./src:/workspace/server"
-      - "./lib:/workspace/lib"
       - "model_registry_cache:/tmp/local_models_cache"
     depends_on:
       - redis
