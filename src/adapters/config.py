@@ -11,6 +11,8 @@ from mlflow.tracking import MlflowClient
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from adapters.model import FALLBACK_TYPES, MODEL_TYPES
+
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +73,7 @@ class ModelConfig(BaseModel):
     @field_validator("fallback")
     @classmethod
     def check_fallback(cls, v: str) -> str:
-        allowed = {"none", "naive", "ar", "prophet", "xgb", "solar", "wind"}
+        allowed = FALLBACK_TYPES
         normalized = str(v).strip().lower()
         if normalized in {"", "false", "null"}:
             normalized = "none"
@@ -82,7 +84,7 @@ class ModelConfig(BaseModel):
     @field_validator("model_type")
     @classmethod
     def check_model_type(cls, v: str) -> str:
-        allowed = {"xgb", "prophet", "naive", "ar", "solar", "wind", "lgbm_forecast"}
+        allowed = MODEL_TYPES
         normalized = str(v).strip().lower()
         if normalized not in allowed:
             raise ValueError(f"'model_type' must be one of: {', '.join(sorted(allowed))}")
