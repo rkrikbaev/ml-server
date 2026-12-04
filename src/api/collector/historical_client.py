@@ -180,14 +180,33 @@ class HistoricalDataClient(HTTPClient):
 
         return timestamps, series
 
-    def prepare_model_data(self, payload: Dict[str, Any], online: bool) -> ModelData:
-        """Validate and convert historical-data payload into model input arrays."""
+    @staticmethod
+    def current_hour_ms() -> int:
+        """Start of the current UTC hour in ms: the end of observed history."""
+        now_utc = datetime.now(timezone.utc)
+        return int(now_utc.replace(minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+    def prepare_model_data(
+        self,
+        payload: Dict[str, Any],
+        online: bool,
+        end_ms: Optional[int] = None,
+    ) -> ModelData:
+        """
+        Validate and convert historical-data payload into model input arrays.
+
+        Slots at or after ``end_ms`` are not observations (SCADA may return
+        plans, placeholders or the unfinished hour) and are dropped before
+        interpolation, so they cannot leak into the history.
+        """
         self.validate_response_payload(payload)
 
         timestamps_list: List[np.ndarray] = []
         values_list: List[np.ndarray] = []
 
         for values in payload.values():
+            if end_ms is not None:
+                values = [item for item in values if int(item[0]) < end_ms]
             timestamps, series = self.extract_series(values, interpolate=not online)
             timestamps_list.append(timestamps)
             values_list.append(series)
@@ -216,6 +235,8 @@ class HistoricalDataClient(HTTPClient):
         except ValueError as error:
             return HTTPMessages.unprocessable_entity_historical_data(str(error))
 
+        end_ms = self.current_hour_ms()
+
         if historical_data_url:
             self.urls = [self.normalize_runtime_url(historical_data_url)]
 
@@ -227,7 +248,7 @@ class HistoricalDataClient(HTTPClient):
                 and "message" in response_data
             ):
                 return response_data
-            return self.prepare_model_data(response_data, online)
+            return self.prepare_model_data(response_data, online, end_ms)
 
         def handle_error(error: Optional[str]) -> JSONResponse:
             return HTTPMessages.service_unavailable_historical_data(error or "")
@@ -241,19 +262,19 @@ class HistoricalDataClient(HTTPClient):
         if result is None:
             if self.should_use_stub():
                 logger.warning("HISTORICAL_DATA returned no result; using synthetic stub payload")
-                return self.prepare_model_data(self.build_stub_payload(request_payload), online)
+                return self.prepare_model_data(self.build_stub_payload(request_payload), online, end_ms)
             return HTTPMessages.unprocessable_entity_historical_data("HISTORICAL_DATA returned empty response")
 
         if isinstance(result, dict) and result.get("status", 0) >= 400:
             if self.should_use_stub():
                 logger.warning("HISTORICAL_DATA returned an error; using synthetic stub payload instead")
-                return self.prepare_model_data(self.build_stub_payload(request_payload), online)
+                return self.prepare_model_data(self.build_stub_payload(request_payload), online, end_ms)
             return result
 
         if isinstance(result, JSONResponse):
             if self.should_use_stub():
                 logger.warning("HISTORICAL_DATA request failed; using synthetic stub payload instead")
-                return self.prepare_model_data(self.build_stub_payload(request_payload), online)
+                return self.prepare_model_data(self.build_stub_payload(request_payload), online, end_ms)
             return result
 
         return result
