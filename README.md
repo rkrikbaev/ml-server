@@ -217,6 +217,8 @@ make test-predict PREDICT_MODEL_ID=model3
 Start here:
 
 - `docs/DOCMAP.txt` - documentation overview and navigation.
+- `docs/ARCHITECTURE.md` - solution diagrams (components, request flow, model selection).
+- `docs/TEST_KIT.md` - checking the server without MLflow and SCADA (`make test-kit`).
 - `docs/API/MAIN.md` - API reference.
 - `docs/API/schema/PREDICT.md` - request schema and validation.
 - `docs/API/MESSAGES.md` - response message formats.

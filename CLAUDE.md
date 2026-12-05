@@ -37,6 +37,7 @@ pytest tests/test_foo.py -v          # single test file
 make smoke-positive                  # positive predict smoke (SCADA stub enabled)
 make smoke-negative                  # negative predict smoke (SCADA stub disabled)
 make test-predict PREDICT_MODEL_ID=model3   # end-to-end async /predict flow
+make test-kit && make test-kit-up && make test-kit-check   # manual check on test bundles, no MLflow/SCADA (docs/TEST_KIT.md)
 ```
 
 ### Linting

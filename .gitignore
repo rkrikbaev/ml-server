@@ -20,3 +20,4 @@ procedures/workflow/exports/
 *.tar.gz
 *.zip
 *.tar
+.test_kit/

@@ -1,4 +1,4 @@
-.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down
+.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down test-kit test-kit-up test-kit-check test-kit-down
 
 MODEL_SERVICE ?= model-server
 PREDICT_URL ?= http://localhost:8030/predict
@@ -12,6 +12,7 @@ PREDICT_OBJECT_REF ?= /root/FP/PROJECT/AKMOLA/@regions/KOKSHETAU/Load/P_load/arc
 PREDICT_CONFIG_FILE ?= $(PREDICT_MODELS_DIR)/$(PREDICT_MODEL_ID)/$(PREDICT_MODEL_RUN_ID)/bundle/configuration/cache_config.json
 PREDICT_MAX_ATTEMPTS ?= 30
 PREDICT_POLL_INTERVAL ?= 1
+TEST_KIT_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.test.yml
 
 help:
 	@echo "🚀 ML-Server Test Environment Management"
@@ -37,6 +38,10 @@ help:
 	@echo "  make notebook-up     - Start Jupyter Notebook Server service"
 	@echo "  make notebook-logs   - Show Jupyter Notebook Server logs"
 	@echo "  make notebook-down   - Stop Jupyter Notebook Server service"
+	@echo "  make test-kit        - Build test bundles in .test_kit/ (inside the server image)"
+	@echo "  make test-kit-up     - Start redis + model-server on the test bundles and SCADA stub"
+	@echo "  make test-kit-check  - Run /predict -> /tasks for every test model"
+	@echo "  make test-kit-down   - Stop the test kit containers"
 
 setup-test:
 	@echo "⚙️  Setting up test environment..."
@@ -195,6 +200,23 @@ notebook-logs:
 notebook-down:
 	@echo "🛑 Stopping Jupyter Notebook Server..."
 	@docker compose stop jupyter-notebook-server
+
+# --- Test kit (docs/TEST_KIT.md) ---
+test-kit:
+	@mkdir -p .test_kit
+	@docker compose run --rm --no-deps \
+		-v "$(CURDIR)/scripts:/workspace/scripts:ro" \
+		-v "$(CURDIR)/.test_kit:/out" \
+		model-server python /workspace/scripts/make_test_kit.py /out
+
+test-kit-up:
+	@$(TEST_KIT_COMPOSE) up -d redis model-server
+
+test-kit-check:
+	@scripts/check_test_kit.sh
+
+test-kit-down:
+	@$(TEST_KIT_COMPOSE) stop model-server redis
 
 .env.test:
 	@cp .env.test .env.test.bak 2>/dev/null || true
