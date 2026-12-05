@@ -40,7 +40,7 @@ services:
       resources:
         limits:
           cpus: '8'
-          memory: 1024M
+          memory: 3072M
     tty: true
     stdin_open: true
     networks:
