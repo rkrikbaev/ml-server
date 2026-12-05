@@ -1,4 +1,4 @@
-.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down test-kit test-kit-up test-kit-check test-kit-down
+.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down test-kit test-kit-up test-kit-check test-kit-down real-kit real-up real-backtest real-down
 
 MODEL_SERVICE ?= model-server
 PREDICT_URL ?= http://localhost:8030/predict
@@ -13,6 +13,11 @@ PREDICT_CONFIG_FILE ?= $(PREDICT_MODELS_DIR)/$(PREDICT_MODEL_ID)/$(PREDICT_MODEL
 PREDICT_MAX_ATTEMPTS ?= 30
 PREDICT_POLL_INTERVAL ?= 1
 TEST_KIT_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.test.yml
+REAL_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.real.yml
+REAL_CSV ?=
+REAL_TZ_OFFSET ?= 5
+REAL_WEEKS ?= 14
+PYTHON ?= python3
 
 help:
 	@echo "🚀 ML-Server Test Environment Management"
@@ -42,6 +47,10 @@ help:
 	@echo "  make test-kit-up     - Start redis + model-server on the test bundles and SCADA stub"
 	@echo "  make test-kit-check  - Run /predict -> /tasks for every test model"
 	@echo "  make test-kit-down   - Stop the test kit containers"
+	@echo "  make real-kit REAL_CSV=path.csv - Build backtest bundles from a real series (datetime;value)"
+	@echo "  make real-up         - Start redis, fake SCADA and model-server on the real series"
+	@echo "  make real-backtest   - Weekly cutoffs, 24 h forecasts vs actuals -> .test_kit_real/report/"
+	@echo "  make real-down       - Stop the real-data containers"
 
 setup-test:
 	@echo "⚙️  Setting up test environment..."
@@ -217,6 +226,24 @@ test-kit-check:
 
 test-kit-down:
 	@$(TEST_KIT_COMPOSE) stop model-server redis
+
+# --- Real-data backtest (docs/TEST_KIT.md) ---
+real-kit:
+	@test -n "$(REAL_CSV)" || { echo "Set REAL_CSV=path/to/series.csv"; exit 1; }
+	@mkdir -p .test_kit_real && cp "$(REAL_CSV)" .test_kit_real/real.csv
+	@docker compose run --rm --no-deps \
+		-v "$(CURDIR)/scripts:/workspace/scripts:ro" \
+		-v "$(CURDIR)/.test_kit_real:/out" \
+		model-server python /workspace/scripts/make_real_kit.py /out/real.csv /out --tz-offset-hours $(REAL_TZ_OFFSET)
+
+real-up:
+	@REAL_TZ_OFFSET=$(REAL_TZ_OFFSET) $(REAL_COMPOSE) up -d redis fake-scada model-server
+
+real-backtest:
+	@$(PYTHON) scripts/backtest_real.py --kit .test_kit_real --weeks $(REAL_WEEKS)
+
+real-down:
+	@$(REAL_COMPOSE) stop model-server fake-scada redis
 
 .env.test:
 	@cp .env.test .env.test.bak 2>/dev/null || true

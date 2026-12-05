@@ -117,3 +117,45 @@ export PYTHONPATH=./src SCADA_STUB_ENABLED=true MODEL_REGISTRY_CACHE_DIR=$PWD/.t
 `.test_kit/cache/<model_id>/Production/1/bundle` и запросите `/predict/<model_id>`.
 В `cache_config.json` должен быть список архивов в `sources`, иначе ответ — 422
 «archives must not be empty».
+
+## Реальные данные: бэктест через сервер
+
+Проверяет точность моделей на настоящем ряду. Фейковый SCADA (`scripts/fake_scada.py`)
+отдаёт ряд со сдвигом во времени: «сейчас» на сервере соответствует точке отсечения в прошлом.
+Для каждой точки сервер строит прогноз на 24 ч, затем прогноз сравнивается с фактом.
+
+Вход — CSV `datetime;value` с заголовком (из Numbers: Файл → Экспортировать → CSV).
+Метки — местное время, сдвиг от UTC задаёт `REAL_TZ_OFFSET` (по умолчанию 5).
+
+```bash
+make real-kit REAL_CSV=/path/to/archives.csv
+```
+
+```bash
+make real-up
+```
+
+```bash
+make real-backtest
+```
+
+```bash
+make real-down
+```
+
+| Модель | Что это |
+|--------|---------|
+| `real_prophet` | Prophet (сезонность по суткам и неделе, multiplicative), обучен на данных до `train_until` (по умолчанию за 14 недель до конца ряда) |
+| `none` | онлайн-Prophet, обучается на 336 ч истории каждого запроса |
+| `real_ar` | AR(24) на 336 ч истории |
+| `real_naive` | повтор истории |
+| `ref_day`, `ref_week` | эталоны без сервера: значение сутки и неделю назад |
+
+- Точки отсечения идут с шагом 7 суток назад от текущего часа (`REAL_WEEKS`, по умолчанию 14),
+  поэтому час суток и день недели совпадают с «сейчас» сервера. Все точки позже `train_until`.
+- Итог в `.test_kit_real/report/`: `report.md` (MAE, RMSE, WAPE, смещение), `backtest.png`,
+  `forecasts.csv`. Для графика нужен `matplotlib` (`make real-backtest PYTHON=...`).
+- Проверка согласованности: `real_naive` должен совпадать с `ref_day`.
+  Если нет, значит, метки прогноза сдвинуты.
+- Порт фейкового SCADA на хосте — `FAKE_SCADA_PORT` (по умолчанию 7081),
+  `curl localhost:7081/state` показывает текущую точку отсечения.

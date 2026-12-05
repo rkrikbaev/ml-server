@@ -1,0 +1,26 @@
+# Real-data backtest overlay: a fake SCADA replays a real series, no stub data.
+# Build the kit first with `make real-kit REAL_CSV=...`; see docs/TEST_KIT.md.
+services:
+  model-server:
+    environment:
+      - SCADA_STUB_ENABLED=false
+      - HISTORICAL_DATA_STUB_ENABLED=false
+    volumes:
+      - "./.test_kit_real/cache:/tmp/local_models_cache"
+      - "./.test_kit_real/models:/workspace/models"
+    depends_on:
+      - redis
+      - fake-scada
+
+  fake-scada:
+    platform: linux/amd64
+    image: fpcloud/ml:1.0.0
+    container_name: fake_scada
+    command: python -u /workspace/scripts/fake_scada.py --csv /data/real.csv --tz-offset-hours ${REAL_TZ_OFFSET:-5} --port 7080
+    volumes:
+      - "./scripts:/workspace/scripts:ro"
+      - "./.test_kit_real:/data:ro"
+    ports:
+      - "${FAKE_SCADA_PORT:-7081}:7080"
+    networks:
+      - ml

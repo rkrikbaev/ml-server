@@ -21,3 +21,4 @@ procedures/workflow/exports/
 *.zip
 *.tar
 .test_kit/
+.test_kit_real/
