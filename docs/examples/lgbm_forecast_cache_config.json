@@ -1,0 +1,37 @@
+{
+  "model_type": "lgbm_forecast",
+  "fallback": "naive",
+  "step": 3600,
+  "input_range": 336,
+  "output_range": 24,
+  "weather_points": [
+    {"name": "Кызылорда", "lat": 44.8488, "lon": 65.5096, "weight": 1.0},
+    {"name": "Арал", "lat": 46.8, "lon": 61.67, "weight": 1.0},
+    {"name": "Жосалы", "lat": 45.49, "lon": 64.08, "weight": 1.0},
+    {"name": "Байконур", "lat": 45.62, "lon": 63.31, "weight": 1.0}
+  ],
+  "sources": {
+    "historical_data": {
+      "type": "historical_data",
+      "url": "http://scada-host/api/v1/read/archives",
+      "request": {
+        "archive": ["/REGION/OBJECT/P_LOSS"]
+      }
+    },
+    "temperature": {
+      "type": "temperature",
+      "url": "http://scada-host/api/v1/read/archives",
+      "request": {
+        "archive": ["/REGION/OBJECT/TEMPERATURE"]
+      }
+    },
+    "weather": {
+      "type": "weather",
+      "url": "http://weather-service/api/v1/forecast",
+      "hours": 48,
+      "request": {
+        "units": "metric"
+      }
+    }
+  }
+}

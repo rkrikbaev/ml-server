@@ -4,52 +4,16 @@
 
 | Папка        | Файл          | Функция / Класс        | Импортирован в \_\_init__.py |
 | ------------ | ------------- | -----------------------| ---------------------------- |
-| **forecast** | date.py       | get_full_days_mask     | ✅                           |
-|              |               | get_weekday            | ✅                           |
-|              |               |                        |                              |
-|              | enums.py      | Threshold              | ✅                           |
-|              |               |                        |                              |
-|              | evaluation.py | count_input_health     | ✅                           |
-|              |               | evaluate_input_health  | ✅                           |
-|              |               |                        |                              |
-|              | inference.py  | predict_default        | ✅                           |
-|              |               | predict                | ✅                           |
+| **forecast** | inference.py  | predict                | ✅                           |
 |              |               |                        |                              |
 |              | model.py      | SbreModel              | 📛                           |
 |              |               | init_model             | ✅                           |
-
-### date.py
-
-Лежат функции для работы с датами
-
-1. get_full_days_mask
-2. get_weekday
-
----
-
-### enums.py
-
-Лежат функции для работы с enum-ами
-
-1. Threshold (class)
-
----
-
-### evaluation.py
-
-Лежат функции для оценки здоровья входных рядов
-
-1. count_input_health
-2. evaluate_input_health
-
----
 
 ### inference.py
 
 Лежат функции для расчёта модели предоставленными данными
 
-1. predict_default
-2. predict
+1. predict
 
 ---
 

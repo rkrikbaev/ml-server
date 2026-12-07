@@ -76,7 +76,8 @@ def timestamps_to_timezoned_timestamps(
 def get_pred_timestamps(ts: np.ndarray, step: int, output_range: int) -> Tuple[int, np.ndarray]:
     """
     Get prediction timestamps for the given timestamps, step, and output
-    range.
+    range. The first label is one step after the last input timestamp, so
+    ``ts`` must hold observed history only (no future slots).
 
     :param np.ndarray ts: Array of timestamps in ms.
     :param int step: Step in ms.
@@ -90,10 +91,7 @@ def get_pred_timestamps(ts: np.ndarray, step: int, output_range: int) -> Tuple[i
     # Convert to Astana timezone
     ts_zoned = timestamps_to_timezoned_timestamps(ts, GMT_TO_ASTANA_HOURS)
 
-    # Split point: assume input is past + future window, so past length = len(ts) - output_range
-    # This avoids incorrect mid-split when W_past != W_future.
-
-    last_past_index = len(ts_zoned) - output_range
+    last_past_index = len(ts_zoned) - 1
     pred_start_dt = pd.to_datetime(ts_zoned[last_past_index], unit="ms")
 
     if step == 2592000000:  # Round to the current month start, then add one month

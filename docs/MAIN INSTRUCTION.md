@@ -103,7 +103,7 @@ ML-сервер (далее Runner) обученных моделей предн
 
 **Монтируемые тома:**
 ```
-./src                → /workspace/server   (серверный код)
+./src                → /workspace/server   (серверный код; общая библиотека в src/lib)
 /local_models_cache  → /workspace/models   (артефакты моделей)
 ```
 
@@ -205,10 +205,46 @@ mlflow server \
 
 ### 4.4 Поддерживаемые типы моделей
 
-| model_type | Библиотека | Назначение |
-|------------|------------|------------|
-| `prophet` | `prophet` | Временные ряды с сезонностью, праздниками |
-| `xgboost` | `xgboost` | Табличные признаки, короткий горизонт |
+Список типов и файлов задаёт таблица `MODEL_TYPES` в `src/adapters/model.py`; из неё же
+`cache_config.json` берёт допустимые значения `model_type` и `fallback`.
+
+| model_type | Файл в `bundle/model/` | Как строится прогноз |
+|------------|------------------------|----------------------|
+| `prophet` | `prophet_model.json` (`prophet.serialize.model_to_json`; старое имя `model.prophet.json`) | Обученная модель предсказывает на метках прогноза, `ds` — наивное UTC-время, как при обучении |
+| `xgb` | `xgb_model.json` (манифест `{"steps": [...]}`) + бустеры шагов | Один бустер на шаг; признаки — лаги + 4 циклических |
+| `solar`, `wind` | как у `xgb` | То же, с признаками погоды |
+| `lr` | `lr_model.pkl` (estimator или `{шаг: estimator}`) | Признаки как у `xgb` |
+| `ar` | не нужен | Авторегрессия порядка `model_parameters.ar_order` (по умолчанию 24) подбирается МНК на истории запроса, прогноз рекурсивный. Нужно ≥ 3×порядок точек истории без NaN |
+| `naive` | не нужен | Повтор истории |
+| `lgbm_forecast` | `lgbm_model.pkl` | См. §4.4.1 |
+
+- `model_parameters` (объект в `cache_config.json`) — настройки конкретного типа; сейчас читается `ar_order`.
+- Онлайн-режим (`model_id = none`) и `fallback: prophet`: Prophet обучается заново на истории
+  каждого запроса (сезонность выбирается по `step`) и предсказывает на метках прогноза.
+- Если файла нет или он не загружается, используется `fallback`; при `fallback: none` запрос
+  завершается ошибкой.
+
+#### 4.4.1 `lgbm_forecast`
+
+Обучается пайплайном `lgbm_forecast/src/pipeline.py`. Артефакт кладётся в бандл как
+`bundle/model/lgbm_model.pkl` (pickle `{"model", "features"}`, опционально `timezone`,
+по умолчанию `Asia/Qyzylorda`). Пример конфигурации:
+[lgbm_forecast_cache_config.json](examples/lgbm_forecast_cache_config.json).
+
+- Только `step = 3600`. Нужно не меньше 168 часов истории; `input_range` задаётся с запасом.
+- История запрашивается без интерполяции: хвостовые пропуски считаются отсутствующими часами.
+- Слоты на текущий час и позже (план, заглушки, незавершённый час) наблюдениями не считаются.
+- Прогнозируются `output_range` часов **после последнего наблюдения**, метки задаёт модель
+  (у остальных типов метки рассчитывает сервер).
+- Температура: наблюдения из источника `temperature` (архив SCADA), остальные часы из `weather`.
+  `weather.hours` должно быть больше `output_range`. Разрывы до 5 часов интерполируются.
+- Для большого региона задаётся `weather_points: [{lat, lon, weight}, ...]` (веса — по нагрузке).
+  Температура считается как `Σ(T_i × W_i) / Σ(W_i)`; час без значения хотя бы в одной точке
+  пропускается. Те же точки должны использоваться при обучении
+  (`pipeline.py train --weather-points`, принимает и сам `cache_config.json`).
+  История температуры по-прежнему берётся из архива источника `temperature`.
+- Если для признака не хватает данных, прогноз не строится (значения `null`).
+- В `fallback` значение `lgbm_forecast` не поддерживается.
 
 ---
 
@@ -231,6 +267,7 @@ mlflow server \
         ▼
 3. Сбор данных
    └── Запрос к внешним REST API согласно data_source_config
+   └── История: только слоты раньше начала текущего часа
    └── Формирование DataFrame для инференса
         │
         ▼
@@ -238,11 +275,12 @@ mlflow server \
    └── mlflow.<framework>.load_model(model_uri)
         │
         ▼
-5. Генерация прогноза
+5. Генерация прогноза (особенности `lgbm_forecast` — см. §4.4.1)
         │
         ▼
 6. Формирование и возврат ответа
-   └── Временной ряд прогноза (timestamp + value)
+   └── Временной ряд прогноза (timestamp + value), первая метка —
+       следующий шаг после последней точки истории
    └── Метаданные (model_id, run_id)
 ```
 
@@ -422,7 +460,7 @@ RZ_API_URL=http://external-datasource.example.com
   "output_range": 36,
   "model_type": "prophet",
   "fallback": "none",
-  "config": {},
+  "model_parameters": {},
   "sources": {
     "historical_data": {
       "type": "historical_data",
@@ -501,6 +539,11 @@ project_root/
 
 ### 10.1 Docker Compose (целевая конфигурация)
 
+> **Временно:** в текущем `docker-compose.yml` сервиса `mlflow` нет. Сервер работает только с уже
+> закэшированными бандлами (`MODEL_REGISTRY_CACHE_DIR`); если бандла нет, `/predict` завершается с 503.
+> Для `model-server` задано `MLFLOW_HTTP_REQUEST_MAX_RETRIES=0`, чтобы недоступный реестр не задерживал ответ.
+> Данные MLflow (том `mlflow_data`, `../local/mlruns`) не удалялись.
+
 ```yaml
 services:
   model-server:
@@ -540,7 +583,7 @@ services:
       resources:
         limits:
           cpus: '8'
-          memory: 1024M
+          memory: 3072M
     tty: true
     stdin_open: true
     networks:

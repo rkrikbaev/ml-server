@@ -2,8 +2,8 @@
 #
 # Self-contained: depends only on pydantic, numpy, scipy (optional).
 # Imported by:
-#   src/api/data_quality/models.py   (re-exports Pydantic schemas)
-#   src/api/data_quality/pipeline.py (re-exports pipeline classes/functions)
+#   src/api/data_quality/router.py
+#   src/api/broker/tasks/predict.py
 #   procedures/workflow/DATA_QUALITY_STANDALONE.ipynb
 #
 # 4-step validation pipeline for SCADA time-series data:

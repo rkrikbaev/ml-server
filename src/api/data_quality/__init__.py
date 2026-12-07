@@ -1,4 +1,3 @@
-from .pipeline import DataQualityPipeline
-from .models import AssessRequest, AssessResponse
+from lib.pipeline import AssessRequest, AssessResponse, DataQualityPipeline
 
 __all__ = ["DataQualityPipeline", "AssessRequest", "AssessResponse"]

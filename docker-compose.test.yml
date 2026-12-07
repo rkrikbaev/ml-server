@@ -1,0 +1,10 @@
+# Test kit overlay: cached test bundles instead of MLflow, synthetic SCADA data.
+# Build the bundles first with `make test-kit`; see docs/TEST_KIT.md.
+services:
+  model-server:
+    environment:
+      - SCADA_STUB_ENABLED=true
+      - HISTORICAL_DATA_STUB_ENABLED=true
+    volumes:
+      - "./.test_kit/cache:/tmp/local_models_cache"
+      - "./.test_kit/models:/workspace/models"

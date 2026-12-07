@@ -90,6 +90,7 @@ return await get_historical_data_client().fetch_model_data(
 После HTTP-вызова historical client:
 
 - валидирует структуру `{archive_name: [[timestamp, value], ...]}`,
+- отбрасывает слоты с `ts >=` начала текущего часа UTC (план, заглушки, незавершённый час — это не наблюдения),
 - преобразует series в numpy-массивы,
 - при `online == false` интерполирует пропуски,
 - возвращает `ModelData = (timestamps_list, values_list, qds_list)`.

@@ -1,13 +1,22 @@
-
-from typing import Any, Optional, Tuple
-import logging
-from threading import RLock
-
-from prophet import Prophet
+from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
+from typing import Any, Callable, Dict, Optional, Tuple
+import json
+import logging
+
 
 from adapters.base_interface import BaseModel
-from adapters.adapters import ARAdapter, LinearRegressionAdapter, NaiveAdapter, ProphetAdapter, SolarAdapter, WindAdapter, XGBoostAdapter
+from adapters.adapters import (
+    ARAdapter,
+    LGBMForecastAdapter,
+    LinearRegressionAdapter,
+    NaiveAdapter,
+    ProphetAdapter,
+    SolarAdapter,
+    WindAdapter,
+    XGBoostAdapter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,22 +39,129 @@ def _build_cache_key(model_rel_dirpath: Optional[str], model_type: Optional[str]
     """
     Build a stable cache key from model path and type.
     Normalizes paths to absolute form for consistent identification.
-    
+
     :param model_rel_dirpath: Path to model (relative or absolute, or 'none')
     :param model_type: Normalized model type ('prophet', 'xgb', 'naive', 'ar')
     :return: Tuple of (normalized_path, model_type) for cache lookup
     """
-    if model_rel_dirpath == "none":
-        key_path = "none"
-    else:
-        model_path = Path(model_rel_dirpath)
-        if model_path.is_absolute():
-            key_path = str(model_path)
-        else:
-            base_dirpath = Path("/workspace/models")
-            key_path = str(base_dirpath / model_path)
-    
+    key_path = "none" if model_rel_dirpath == "none" else str(_resolve_model_dir(model_rel_dirpath))
     return (key_path, str(model_type or "").strip().lower())
+
+
+def _resolve_model_dir(model_rel_dirpath: str) -> Path:
+    model_path = Path(model_rel_dirpath)
+    return model_path if model_path.is_absolute() else Path("/workspace/models") / model_path
+
+
+# ============================================================================
+# Model type registry
+# ============================================================================
+# Each type lists the files it looks for in bundle/model (empty: no file needed),
+# how to build the adapter from the file found and the config's model_parameters,
+# and how to build it as a fallback when the primary model cannot be loaded
+# (None: not allowed as fallback).
+
+Params = Dict[str, Any]
+
+
+def _load_step_boosters(manifest_path: Path) -> dict:
+    """Load the per-step XGBoost boosters listed in an xgb_model.json manifest."""
+    import xgboost as xgb
+
+    with open(manifest_path, "r") as f:
+        manifest = json.load(f)
+
+    boosters = {}
+    for step_file in manifest.get("steps", []):
+        booster = xgb.Booster()
+        booster.load_model(str(manifest_path.parent / step_file))
+        step_num = int(step_file.split("_")[-1].split(".")[0])
+        boosters[step_num] = booster
+
+    if not boosters:
+        raise ValueError(f"No step files found in manifest {manifest_path}")
+    return boosters
+
+
+def _step_booster_loader(adapter_cls: type, model_name: str) -> Callable[[Path, Params], BaseModel]:
+    def load(model_file: Path, _params: Params) -> BaseModel:
+        model = adapter_cls(model_name=model_name, legacy_model=_load_step_boosters(model_file))
+        model.load()
+        return model
+    return load
+
+
+def _load_lr(model_file: Path, _params: Params) -> BaseModel:
+    import joblib
+
+    raw = joblib.load(str(model_file))
+    # Either a plain estimator or a dict of step estimators.
+    legacy_model = {int(k): v for k, v in raw.items()} if isinstance(raw, dict) else raw
+    model = LinearRegressionAdapter(model_name="lr_model", legacy_model=legacy_model)
+    model.load()
+    return model
+
+
+def _load_lgbm_forecast(model_file: Path, _params: Params) -> BaseModel:
+    import joblib
+
+    return LGBMForecastAdapter(bundle=joblib.load(str(model_file)))
+
+
+def _load_prophet(model_file: Path, _params: Params) -> BaseModel:
+    from prophet.serialize import model_from_json
+
+    with open(model_file, "r") as f:
+        return ProphetAdapter(model_name="prophet_model", fitted_model=model_from_json(f.read()))
+
+
+@dataclass(frozen=True)
+class ModelType:
+    files: Tuple[str, ...]
+    load: Callable[[Optional[Path], Params], BaseModel]
+    as_fallback: Optional[Callable[[], BaseModel]]
+
+
+MODEL_TYPES: Dict[str, ModelType] = {
+    "naive": ModelType(
+        (),
+        lambda _file, _params: NaiveAdapter(model_name="naive_model", horizon=24),
+        lambda: NaiveAdapter(model_name="naive_fallback", horizon=24),
+    ),
+    "ar": ModelType(
+        (),
+        lambda _file, params: ARAdapter(model_name="ar_model", order=params.get("ar_order")),
+        lambda: ARAdapter(model_name="ar_fallback"),
+    ),
+    "prophet": ModelType(
+        ("prophet_model.json", "model.prophet.json"),
+        _load_prophet,
+        lambda: ProphetAdapter(model_name="prophet_fallback"),
+    ),
+    "xgb": ModelType(
+        ("xgb_model.json",),
+        _step_booster_loader(XGBoostAdapter, "xgboost_model"),
+        lambda: XGBoostAdapter(model_name="xgb_fallback"),
+    ),
+    "solar": ModelType(
+        ("xgb_model.json",),
+        _step_booster_loader(SolarAdapter, "solar_model"),
+        lambda: SolarAdapter(model_name="solar_fallback"),
+    ),
+    "wind": ModelType(
+        ("xgb_model.json",),
+        _step_booster_loader(WindAdapter, "wind_model"),
+        lambda: WindAdapter(model_name="wind_fallback"),
+    ),
+    "lr": ModelType(
+        ("lr_model.pkl",),
+        _load_lr,
+        lambda: LinearRegressionAdapter(model_name="lr_fallback"),
+    ),
+    "lgbm_forecast": ModelType(("lgbm_model.pkl",), _load_lgbm_forecast, None),
+}
+
+FALLBACK_TYPES = frozenset({"none"} | {name for name, spec in MODEL_TYPES.items() if spec.as_fallback})
 
 
 def _normalize_model_type(model_type: Optional[str]) -> str:
@@ -53,7 +169,7 @@ def _normalize_model_type(model_type: Optional[str]) -> str:
     normalized = str(model_type or "").strip().lower()
     if normalized in {"", "null"}:
         raise ValueError("model_type must be provided in model config")
-    if normalized in {"xgb", "prophet", "naive", "ar", "solar", "wind", "lr"}:
+    if normalized in MODEL_TYPES:
         return normalized
     raise ValueError(f"Unsupported model_type: {model_type}")
 
@@ -70,21 +186,38 @@ def _build_fallback_model(fallback: str) -> Optional[BaseModel]:
     """Create fallback adapter by configured name; return None when disabled."""
     if fallback == "none":
         return None
-    if fallback == "naive":
-        return NaiveAdapter(model_name="naive_fallback", horizon=24)
-    if fallback == "ar":
-        return ARAdapter(model_name="ar_fallback")
-    if fallback == "prophet":
-        return ProphetAdapter(model_name="prophet_fallback")
-    if fallback == "xgb":
-        return XGBoostAdapter(model_name="xgb_fallback")
-    if fallback == "solar":
-        return SolarAdapter(model_name="solar_fallback")
-    if fallback == "wind":
-        return WindAdapter(model_name="wind_fallback")
-    if fallback == "lr":
-        return LinearRegressionAdapter(model_name="lr_fallback")
-    raise ValueError(f"Unsupported fallback model: {fallback}")
+    if fallback not in FALLBACK_TYPES:
+        raise ValueError(f"Unsupported fallback model: {fallback}")
+    return MODEL_TYPES[fallback].as_fallback()
+
+
+def _load_bundle_model(model_type: str, model_dirpath: Path, fallback: str, params: Params) -> BaseModel:
+    """Load a model of the given type from bundle/model, or its fallback."""
+    spec = MODEL_TYPES[model_type]
+    if not spec.files:
+        return spec.load(None, params)
+
+    model_file = next(
+        (model_dirpath / name for name in spec.files if (model_dirpath / name).is_file()),
+        None,
+    )
+    if model_file is None:
+        missing = model_dirpath / spec.files[0]
+        fallback_model = _build_fallback_model(fallback)
+        if fallback_model is None:
+            raise FileNotFoundError(f"{model_type} model file not found and fallback disabled: {missing}")
+        logger.warning("%s model file not found: %s; using fallback '%s'", model_type, missing, fallback)
+        return fallback_model
+
+    try:
+        logger.info("Loading %s model from %s", model_type, model_file)
+        return spec.load(model_file, params)
+    except Exception as exc:
+        fallback_model = _build_fallback_model(fallback)
+        if fallback_model is None:
+            raise
+        logger.error("Failed to load %s model: %s; using fallback '%s'", model_type, exc, fallback)
+        return fallback_model
 
 
 def init_model(
@@ -93,383 +226,55 @@ def init_model(
     use_dynamic_normalization: bool = False,
     fallback: str = "none",
     model_type: Optional[str] = None,
+    model_parameters: Optional[Params] = None,
 ) -> Any:
     """
-    Initialize model by path, step and use_dynamic_normalization.
-    
-    Updated to use adapter pattern instead of deprecated fpforecast module.
-    Includes single-entry in-memory cache per worker process for latest model version.
+    Return the adapter for a model directory, from the per-process cache or freshly loaded.
 
-    :param str model_rel_dirpath: Path to model directory.
+    :param str model_rel_dirpath: bundle/model directory, or 'none' for the online flow.
     :param int step: Step in milliseconds.
-    :param bool use_dynamic_normalization: Whether to use dynamic normalization.
-    :param str fallback: Fallback model type if primary load fails.
-    :param str model_type: Model type identifier ('prophet', 'xgb', 'naive', 'ar').
-
-    :return: Model instance (BaseModel or Prophet), either from cache or newly loaded.
-    :rtype: Any
+    :param bool use_dynamic_normalization: Unused, kept for callers.
+    :param str fallback: Fallback model type if the primary load fails.
+    :param str model_type: One of MODEL_TYPES.
+    :param dict model_parameters: cache_config.json model_parameters (e.g. ar_order).
 
     :raises Exception: If model cannot be loaded and fallback is disabled.
     """
-
-    # --- Cache Lookup ---
-    # Check if we have this exact model version cached; if yes, return immediately.
-    # Cache key combines model path (version identity) and type.
     cache_key = _build_cache_key(model_rel_dirpath, model_type)
-    
+
     with _MODEL_CACHE_LOCK:
         if cache_key in _MODEL_CACHE:
             _CACHE_STATS["hits"] += 1
-            cached_model = _MODEL_CACHE[cache_key]
-            logger.info(
-                "Model cache HIT for key=%s (total_hits=%d)",
-                cache_key,
-                _CACHE_STATS["hits"],
-            )
-            return cached_model
-        else:
-            _CACHE_STATS["misses"] += 1
-            logger.debug(
-                "Model cache MISS for key=%s (total_misses=%d)",
-                cache_key,
-                _CACHE_STATS["misses"],
-            )
-    
-    # --- Cache Miss: Proceed with Model Load (within lock for atomic replace) ---
-    with _MODEL_CACHE_LOCK:
-        # Double-check: another thread may have loaded this version while we waited for lock
-        if cache_key in _MODEL_CACHE:
-            _CACHE_STATS["hits"] += 1
-            cached_model = _MODEL_CACHE[cache_key]
-            logger.info("Model cache HIT (double-check) for key=%s", cache_key)
-            return cached_model
-        
-        # Still miss: load the model
+            logger.info("Model cache HIT for key=%s (total_hits=%d)", cache_key, _CACHE_STATS["hits"])
+            return _MODEL_CACHE[cache_key]
+
+        _CACHE_STATS["misses"] += 1
         logger.info("Model cache LOAD starting for key=%s", cache_key)
-        
-        fallback = _normalize_fallback_name(fallback)
 
         if model_rel_dirpath == "none":
-            logger.info("model_rel_dirpath is 'none', creating new Prophet model")
-
-            if step == 2592000000:  # Monthly (30 days) step expected to have 12+ months of data
-                seasonality_kwargs = {
-                    "daily_seasonality": False,
-                    "weekly_seasonality": False,
-                    "yearly_seasonality": True,
-                }
-
-            elif step == 86400000:  # Daily step expected to have 30+ days of data
-                seasonality_kwargs = {
-                    "daily_seasonality": True,
-                    "weekly_seasonality": True,
-                    "yearly_seasonality": False,
-                }
-
-            elif step == 3600000:  # Hourly step expected to have 30+ days of data
-                seasonality_kwargs = {
-                    "daily_seasonality": True,
-                    "weekly_seasonality": False,
-                    "yearly_seasonality": False,
-                }
-
-            # Create new Prophet model to train on the provided inputs and no normalization
-            prophet_model = Prophet(
-                changepoint_prior_scale=0.1,
-                changepoint_range=0.9,
-                growth="flat",
-                # mcmc_samples=100,
-                n_changepoints=5,
-                seasonality_mode="multiplicative",
-                seasonality_prior_scale=30.0,
-                **seasonality_kwargs
-            )
-            
-            # Wrap Prophet model in adapter
-            model = ProphetAdapter(model_name="prophet_new", legacy_model=prophet_model)
-
+            # Online flow: Prophet fitted on each request's history.
+            model = ProphetAdapter(model_name="prophet_online")
         else:
-            model_type = _normalize_model_type(model_type)
-
-            model_path = Path(model_rel_dirpath)
-            if model_path.is_absolute():
-                model_dirpath = model_path
-            else:
-                base_dirpath = Path("/workspace/models")
-                model_dirpath = base_dirpath / model_path
-            
             try:
-                if model_type == "naive":
-                    logger.info("Initializing Naive (historical replay) model")
-                    horizon = 24
-                    model = NaiveAdapter(model_name="naive_model", horizon=horizon)
-
-                elif model_type == "ar":
-                    logger.info("Initializing AR adapter model")
-                    model = ARAdapter(model_name="ar_model")
-
-                elif model_type == "xgb":
-                    logger.info(f"Loading XGBoost model from {model_dirpath}")
-                    model_filepath = model_dirpath / "xgb_model.json"
-                    
-                    if not model_filepath.is_file():
-                        fallback_model = _build_fallback_model(fallback)
-                        if fallback_model is None:
-                            raise FileNotFoundError(f"Model file not found and fallback disabled: {model_filepath}")
-                        logger.warning(
-                            "Model file not found: %s; using configured fallback '%s'",
-                            model_filepath,
-                            fallback,
-                        )
-                        model = fallback_model
-                    else:
-                        logger.info(f"Loading XGBoost model from {model_filepath}")
-                        # Try to load multi-step XGBoost models, wrap in adapter
-                        try:
-                            import json
-                            import xgboost as xgb
-                            
-                            with open(model_filepath, 'r') as f:
-                                manifest = json.load(f)
-                            
-                            # Load all step boosters
-                            step_files = manifest.get("steps", [])
-                            models_dict = {}
-                            
-                            for step_file in step_files:
-                                booster_path = model_dirpath / step_file
-                                booster = xgb.Booster()
-                                booster.load_model(str(booster_path))
-                                # Extract step number from filename
-                                step_num = int(step_file.split("_")[-1].split(".")[0])
-                                models_dict[step_num] = booster
-                            
-                            if not models_dict:
-                                raise ValueError("No step files found in manifest")
-                            
-                            # Wrap loaded boosters in XGBoostAdapter
-                            model = XGBoostAdapter(model_name="xgboost_model", legacy_model=models_dict)
-                            model.load()
-                            
-                        except Exception as e:
-                            fallback_model = _build_fallback_model(fallback)
-                            if fallback_model is None:
-                                raise
-                            logger.error(
-                                "Failed to load XGBoost model: %s; using configured fallback '%s'",
-                                e,
-                                fallback,
-                            )
-                            model = fallback_model
-
-                elif model_type == "solar":
-                    logger.info(f"Loading Solar (XGBoost) model from {model_dirpath}")
-                    model_filepath = model_dirpath / "xgb_model.json"
-
-                    if not model_filepath.is_file():
-                        fallback_model = _build_fallback_model(fallback)
-                        if fallback_model is None:
-                            raise FileNotFoundError(
-                                f"Solar model file not found and fallback disabled: {model_filepath}"
-                            )
-                        logger.warning(
-                            "Solar model file not found: %s; using configured fallback '%s'",
-                            model_filepath,
-                            fallback,
-                        )
-                        model = fallback_model
-                    else:
-                        try:
-                            import json as _json
-                            import xgboost as xgb
-
-                            with open(model_filepath, "r") as f:
-                                manifest = _json.load(f)
-
-                            step_files = manifest.get("steps", [])
-                            models_dict: dict = {}
-                            for step_file in step_files:
-                                booster_path = model_dirpath / step_file
-                                booster = xgb.Booster()
-                                booster.load_model(str(booster_path))
-                                step_num = int(step_file.split("_")[-1].split(".")[0])
-                                models_dict[step_num] = booster
-
-                            if not models_dict:
-                                raise ValueError("No step files found in solar model manifest")
-
-                            model = SolarAdapter(model_name="solar_model", legacy_model=models_dict)
-                            model.load()
-                            logger.info(
-                                "Solar model loaded: %d step boosters, features=%d",
-                                len(models_dict),
-                                models_dict[sorted(models_dict)[0]].num_features(),
-                            )
-
-                        except Exception as exc:
-                            fallback_model = _build_fallback_model(fallback)
-                            if fallback_model is None:
-                                raise
-                            logger.error(
-                                "Failed to load Solar model: %s; using configured fallback '%s'",
-                                exc,
-                                fallback,
-                            )
-                            model = fallback_model
-
-                elif model_type == "wind":
-                    logger.info(f"Loading Wind (XGBoost) model from {model_dirpath}")
-                    model_filepath = model_dirpath / "xgb_model.json"
-
-                    if not model_filepath.is_file():
-                        fallback_model = _build_fallback_model(fallback)
-                        if fallback_model is None:
-                            raise FileNotFoundError(
-                                f"Wind model file not found and fallback disabled: {model_filepath}"
-                            )
-                        logger.warning(
-                            "Wind model file not found: %s; using configured fallback '%s'",
-                            model_filepath,
-                            fallback,
-                        )
-                        model = fallback_model
-                    else:
-                        try:
-                            import json as _json
-                            import xgboost as xgb
-
-                            with open(model_filepath, "r") as f:
-                                manifest = _json.load(f)
-
-                            step_files = manifest.get("steps", [])
-                            models_dict: dict = {}
-                            for step_file in step_files:
-                                booster_path = model_dirpath / step_file
-                                booster = xgb.Booster()
-                                booster.load_model(str(booster_path))
-                                step_num = int(step_file.split("_")[-1].split(".")[0])
-                                models_dict[step_num] = booster
-
-                            if not models_dict:
-                                raise ValueError("No step files found in wind model manifest")
-
-                            model = WindAdapter(model_name="wind_model", legacy_model=models_dict)
-                            model.load()
-                            logger.info(
-                                "Wind model loaded: %d step boosters, features=%d",
-                                len(models_dict),
-                                models_dict[sorted(models_dict)[0]].num_features(),
-                            )
-
-                        except Exception as exc:
-                            fallback_model = _build_fallback_model(fallback)
-                            if fallback_model is None:
-                                raise
-                            logger.error(
-                                "Failed to load Wind model: %s; using configured fallback '%s'",
-                                exc,
-                                fallback,
-                            )
-                            model = fallback_model
-
-                elif model_type == "lr":
-                    logger.info("Loading LinearRegression model from %s", model_dirpath)
-                    model_filepath = model_dirpath / "lr_model.pkl"
-
-                    if not model_filepath.is_file():
-                        fallback_model = _build_fallback_model(fallback)
-                        if fallback_model is None:
-                            raise FileNotFoundError(
-                                f"LR model file not found and fallback disabled: {model_filepath}"
-                            )
-                        logger.warning(
-                            "LR model file not found: %s; using configured fallback '%s'",
-                            model_filepath,
-                            fallback,
-                        )
-                        model = fallback_model
-                    else:
-                        try:
-                            import joblib
-
-                            raw = joblib.load(str(model_filepath))
-
-                            # Accept either a plain estimator or a dict of step estimators
-                            if isinstance(raw, dict):
-                                legacy_model = {int(k): v for k, v in raw.items()}
-                            else:
-                                legacy_model = raw
-
-                            model = LinearRegressionAdapter(
-                                model_name="lr_model", legacy_model=legacy_model
-                            )
-                            model.load()
-                            n_steps = len(legacy_model) if isinstance(legacy_model, dict) else 1
-                            logger.info("LR model loaded: %d step(s)", n_steps)
-
-                        except Exception as exc:
-                            fallback_model = _build_fallback_model(fallback)
-                            if fallback_model is None:
-                                raise
-                            logger.error(
-                                "Failed to load LR model: %s; using configured fallback '%s'",
-                                exc,
-                                fallback,
-                            )
-                            model = fallback_model
-
-                elif model_type == "prophet":
-                    logger.info(f"Loading Prophet model from {model_dirpath}")
-                    model_filepath = model_dirpath / "prophet_model.json"
-                    if not model_filepath.is_file():
-                        legacy_model_filepath = model_dirpath / "model.prophet.json"
-                        if legacy_model_filepath.is_file():
-                            model_filepath = legacy_model_filepath
-                    
-                    if not model_filepath.is_file():
-                        fallback_model = _build_fallback_model(fallback)
-                        if fallback_model is None:
-                            raise FileNotFoundError(f"Model file not found and fallback disabled: {model_filepath}")
-                        logger.warning(
-                            "Model file not found: %s; using configured fallback '%s'",
-                            model_filepath,
-                            fallback,
-                        )
-                        model = fallback_model
-                    else:
-                        logger.info(f"Loading Prophet model from {model_filepath}")
-                        # Try to load legacy model, wrap in adapter
-                        try:
-                            import json
-                            with open(model_filepath, 'r') as f:
-                                model_data = json.load(f)
-                            model = ProphetAdapter(model_name="prophet_model")
-                        except Exception as e:
-                            fallback_model = _build_fallback_model(fallback)
-                            if fallback_model is None:
-                                raise
-                            logger.error(
-                                "Failed to load Prophet model: %s; using configured fallback '%s'",
-                                e,
-                                fallback,
-                            )
-                            model = fallback_model
+                model = _load_bundle_model(
+                    _normalize_model_type(model_type),
+                    _resolve_model_dir(model_rel_dirpath),
+                    _normalize_fallback_name(fallback),
+                    dict(model_parameters or {}),
+                )
             except Exception as e:
                 logger.error(f"Error initializing model: {e}")
                 raise
 
         logger.info(f"Initialized model: {model}")
-        
-        # --- Cache Store: Atomic single-entry replacement ---
-        # Evict old entry (if any) and store new model version
+
+        # Single-entry cache: the new model replaces the previous one.
         if _MODEL_CACHE:
-            old_key = list(_MODEL_CACHE.keys())[0]
-            old_model = _MODEL_CACHE.pop(old_key)
+            old_key = next(iter(_MODEL_CACHE))
+            _MODEL_CACHE.pop(old_key)
             _CACHE_STATS["evictions"] += 1
             logger.info("Model cache EVICT key=%s (replaced by %s, total_evictions=%d)", old_key, cache_key, _CACHE_STATS["evictions"])
-        
-        _MODEL_CACHE[cache_key] = model
-        logger.info("Model cache STORE key=%s (total_stored=1, hits=%d, misses=%d)", cache_key, _CACHE_STATS["hits"], _CACHE_STATS["misses"])
-        
-        return model
 
+        _MODEL_CACHE[cache_key] = model
+        logger.info("Model cache STORE key=%s (hits=%d, misses=%d)", cache_key, _CACHE_STATS["hits"], _CACHE_STATS["misses"])
+        return model

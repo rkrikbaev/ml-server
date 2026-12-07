@@ -19,8 +19,7 @@ from fastapi.responses import JSONResponse
 
 from api.collector import HistoricalDataClient, get_historical_data_client
 
-from .models import AssessRequest
-from .pipeline import DataQualityPipeline, _dt_to_ms
+from lib.pipeline import AssessRequest, DataQualityPipeline, _dt_to_ms
 
 logger = logging.getLogger(__name__)
 

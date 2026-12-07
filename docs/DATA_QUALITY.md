@@ -114,10 +114,8 @@ pip install pydantic numpy scipy pandas requests plotly
 ## 5. Структура кода
 
 ```
-lib/pipeline.py                        ← единственный источник логики (схемы + пайплайн)
+src/lib/pipeline.py                    ← единственный источник логики (схемы + пайплайн)
 src/api/data_quality/
-    models.py                          ← re-export из lib/pipeline.py
-    pipeline.py                        ← re-export из lib/pipeline.py
     router.py                          ← POST /data-quality/assess
 src/api/broker/tasks/predict.py        ← _assess_data_quality() вызывается при прогнозе
 ```

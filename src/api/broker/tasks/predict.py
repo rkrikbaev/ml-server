@@ -1,5 +1,7 @@
 
 
+import asyncio
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from numpy import maximum, isnan, array
 import numpy as np
@@ -8,6 +10,8 @@ import logging
 
 from api import HTTPStatuses, HTTPMessages
 from api.collector import get_cmms_client, get_historical_data_client, get_weather_client
+from api.utils import interpolate_nan_1d
+from adapters.adapters import LGBMForecastAdapter
 from adapters import (
     init_model,
     predict,
@@ -188,11 +192,49 @@ def _assess_data_quality(
         return None
 
 
+async def _get_weighted_temperature_forecast(
+    config: Any,
+    output_range: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Region temperature forecast: sum(T_i * W_i) / sum(W_i) over weather_points.
+
+    Same formula as the training pipeline. Only hours present at every point are
+    returned, and a failed point fails the whole request.
+    """
+    hours = config.weather_hours or max(output_range, 1)
+    try:
+        client = get_weather_client(config.weather_url)
+        payloads = await asyncio.gather(*(
+            client.get_forecast(lat=p.lat, lon=p.lon, hours=hours, units=config.weather_units)
+            for p in config.weather_points
+        ))
+    except Exception as error:
+        logger.warning("Weighted weather fetch failed: %s", error)
+        return None
+
+    series = [LGBMForecastAdapter._forecast_temperature(payload) for payload in payloads]
+    common_hours = set(series[0]).intersection(*series[1:])
+    total = sum(p.weight for p in config.weather_points)
+    return {
+        "hourly": [
+            {
+                "timestamp": ts,
+                "temperature": sum(p.weight * s[ts] for p, s in zip(config.weather_points, series)) / total,
+            }
+            for ts in sorted(common_hours)
+        ]
+    }
+
+
 async def _get_weather_payload(
     config: Any,
     output_range: int,
 ) -> Optional[Dict[str, Any]]:
     """Fetch weather forecast when model config provides coordinates."""
+    if getattr(config, "model_type", None) == "lgbm_forecast" and config.weather_points:
+        return await _get_weighted_temperature_forecast(config, output_range)
+
     if config.weather_lat is None or config.weather_lon is None:
         return None
 
@@ -207,6 +249,48 @@ async def _get_weather_payload(
         )
     except Exception:
         return None
+
+
+def _current_hour_ms() -> int:
+    """
+    Start of the current hour. SCADA may return slots at or after it (plans,
+    placeholders, the unfinished hour); they are not observations.
+    """
+    now = datetime.now(timezone.utc)
+    return int(now.replace(minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+
+async def _get_temperature_history(
+    config: Any,
+    step: int,
+    input_range: Optional[int],
+    output_range: int,
+) -> Optional[List[List[float]]]:
+    """Fetch observed temperature as [timestamp_ms, value] pairs, if configured."""
+    if not config.temperature_archives:
+        return None
+
+    try:
+        result = await get_historical_data_client().fetch_model_data(
+            archives=config.temperature_archives,
+            step=step,
+            input_range=input_range,
+            output_range=output_range,
+            online=True,  # keep gaps; the adapter decides what may be filled
+            # The client is shared and keeps the last URL, so always pass one.
+            historical_data_url=config.temperature_url or config.historical_data_url,
+            request_overrides=config.temperature_request_overrides,
+        )
+    except Exception as error:
+        logger.warning("Temperature history fetch failed: %s", error)
+        return None
+
+    if not isinstance(result, tuple) or not result[0]:
+        logger.warning("Temperature history is unavailable: %s", result)
+        return None
+
+    current_hour = _current_hour_ms()
+    return [[int(ts), float(v)] for ts, v in zip(result[0][0], result[1][0]) if ts < current_hour]
 
 
 async def _get_historical_data_payload(
@@ -324,7 +408,12 @@ async def logic(
         output_range = config.output_range
 
         # --- HISTORICAL DATA ---
-        output = await _get_historical_data_payload(config, step, input_range, output_range, online)
+        # lgbm_forecast needs raw gaps: interpolation would turn missing trailing
+        # hours into flat "observations" and shift the forecast start.
+        is_lgbm = config.model_type == "lgbm_forecast"
+        output = await _get_historical_data_payload(
+            config, step, input_range, output_range, online or is_lgbm
+        )
         if isinstance(output, dict):
             return output
 
@@ -344,7 +433,26 @@ async def logic(
         )
 
         # --- Model initialization ---
-        model = init_model(model_source, step, config.use_dynamic_normalization, config.fallback, config.model_type)
+        model = init_model(
+            model_source,
+            step,
+            config.use_dynamic_normalization,
+            config.fallback,
+            config.model_type,
+            model_parameters=config.model_parameters,
+        )
+
+        # --- lgbm_forecast inputs ---
+        extra_inputs: Dict[str, Any] = {}
+        if isinstance(model, LGBMForecastAdapter):
+            current_hour = _current_hour_ms()
+            value = [np.where(ts < current_hour, v, np.nan) for ts, v in zip(timestamp, value)]
+            extra_inputs["temperature_history"] = await _get_temperature_history(
+                config, step, input_range, output_range
+            )
+        elif is_lgbm and not online:
+            # A fallback adapter expects the usual gap-free series.
+            value = [interpolate_nan_1d(series) for series in value]
 
         # --- Weather ---
         weather_data = await _get_weather_payload(config, output_range)
@@ -375,6 +483,7 @@ async def logic(
                 online=online,
                 df_rz_melt=df_rz,
                 weather_data=weather_data,
+                **extra_inputs,
             )
         except Exception as e:
             return HTTPMessages.unprocessable_entity_forecast(str(e))

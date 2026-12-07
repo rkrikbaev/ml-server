@@ -101,7 +101,6 @@ Stage 6: Post-Processing
   ├─ Input: Predictions + CMMS payload + quality assessment
   ├─ Actions:
   │   ├─ _apply_planned_adjustments() → adjust by timestamp
-  │   ├─ count_input_health() → quality score
   │   └─ _build_result() → final response structure
   └─ Output: HTTP response {status, data, message, quality}
   
@@ -333,7 +332,6 @@ HTTP 404 or stale task state
 | `_get_weather_payload()` | `tasks/predict.py` | Fetch weather (optional) |
 | `_get_planned_adjustments()` | `tasks/predict.py` | Fetch CMMS (optional) |
 | `HistoricalDataClient.fetch_model_data()` | `collector/historical_client.py` | API call |
-| `count_input_health()` | `forecast/evaluation.py` | Calculate quality score |
 
 ### Stage 5: Inference
 

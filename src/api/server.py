@@ -10,7 +10,7 @@ import os
 import resource
 
 from fastapi import FastAPI, Request, Query
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError, HTTPException
 
 from api.utils import get_fields
@@ -31,7 +31,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(data_quality_router)
 messages = HTTPMessages()
-UI_DIR = Path(__file__).resolve().parent / "ui"
 
 
 # --- ERRORS ---
@@ -57,21 +56,6 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
 
 
 # --- API ---
-
-@app.get("/ui")
-async def ui_index() -> FileResponse:
-    return FileResponse(UI_DIR / "index.html")
-
-
-@app.get("/ui/styles.css")
-async def ui_styles() -> FileResponse:
-    return FileResponse(UI_DIR / "styles.css", media_type="text/css")
-
-
-@app.get("/ui/app.js")
-async def ui_script() -> FileResponse:
-    return FileResponse(UI_DIR / "app.js", media_type="application/javascript")
-
 
 @app.get("/ui/model-config")
 async def ui_model_config(model_id: str = Query(..., min_length=1)) -> JSONResponse:

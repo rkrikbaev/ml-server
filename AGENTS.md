@@ -87,7 +87,7 @@ Client → GET /tasks/{task_id}  [polls until result ready]
 | `src/adapters/provider.py` | `ModelProvider` — MLflow bundle download & local cache |
 | `src/adapters/model.py` | `init_model()` — adapter instantiation + single-entry cache |
 | `src/adapters/inference.py` | `predict()` — delegates to adapter's `BaseModel.predict()` |
-| `src/adapters/adapters.py` | `ARAdapter`, `ProphetAdapter`, `XGBoostAdapter`, `NaiveAdapter` |
+| `src/adapters/adapters.py` | `ARAdapter`, `ProphetAdapter`, `XGBoostAdapter`, `SolarAdapter`, `WindAdapter`, `LinearRegressionAdapter`, `NaiveAdapter`, `LGBMForecastAdapter` |
 | `src/adapters/base_interface.py` | `BaseModel`, `PredictionInput`, `PredictionOutput` contracts |
 
 ### Model resolution (MLflow → local cache)
@@ -108,7 +108,8 @@ On MLflow unavailability, the most recently cached bundle for that `model_id`+`s
 
 - `step` (seconds) — time resolution
 - `input_range` / `output_range` — history lookback / forecast horizon (in steps)
-- `model_type` — one of `prophet`, `xgb`, `ar`, `naive`
+- `model_type` — a key of `MODEL_TYPES` in `src/adapters/model.py`
+- `model_parameters` — model-specific settings (e.g. `ar_order`)
 - `fallback` — fallback adapter on load failure
 - `sources` — dict of data sources; `_get_source()` resolves by name or `type` field
 
@@ -124,7 +125,7 @@ class MyAdapter(BaseModel):
     def predict(self, input_data: PredictionInput) -> PredictionOutput: ...
 ```
 
-`init_model()` in `src/adapters/model.py` maintains a single-entry in-process LRU cache keyed by `(normalized_model_path, model_type)`. It instantiates the right adapter and calls `load()`. On failure it falls back to the configured fallback adapter (or `None`).
+`init_model()` in `src/adapters/model.py` looks the type up in `MODEL_TYPES` (bundle file names, loader, fallback builder) and keeps a single-entry in-process cache keyed by `(normalized_model_path, model_type)`. If the file is missing or fails to load it builds the configured fallback adapter, or raises when `fallback` is `none`. `ModelConfig` takes its allowed `model_type`/`fallback` values from the same table.
 
 ### Broker modes
 
@@ -195,4 +196,4 @@ Note: the `output` array is `[timestamp_ms, value, null]` — the third element 
 - On MLflow unavailability, `ModelProvider` falls back to the most recently cached bundle for that `model_id`+`selector`. `bundle_path=None` in `SyncResult` means no bundle available → worker returns 503.
 - `/workspace/models` is NOT a fallback for offline predictions (only used by legacy `load_model_config` path when no bundle is passed).
 - CMMS planned-adjustment code exists but is commented out — do not activate without an explicit task.
-- Supported `model_type` values: `prophet`, `xgb`, `ar`, `naive`. Supported `fallback` values: same set plus `none`.
+- Supported `model_type` values: `prophet`, `xgb`, `solar`, `wind`, `lr`, `ar`, `naive`, `lgbm_forecast`. Supported `fallback` values: the same except `lgbm_forecast`, plus `none`. Per-type behaviour is in `docs/MAIN INSTRUCTION.md` §4.4.

@@ -504,9 +504,6 @@ Web UI (frontend consumes via AJAX)
 | `/ui/models/{model_id}/runs` | GET | Model run history | 200 + run list |
 | `/ui/runtime-status` | GET | System CPU/memory | 200 + metrics |
 | `/ui/model-config` | GET | Raw + normalized config | 200 + config or 404 |
-| `/ui` | GET | Web UI HTML | 200 + index.html |
-| `/ui/styles.css` | GET | UI styles | 200 + CSS |
-| `/ui/app.js` | GET | UI JavaScript | 200 + JS |
 
 ---
 

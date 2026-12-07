@@ -1,16 +1,8 @@
 """
 adapters.py
 
-Адаптеры для моделей прогнозирования используя base_interface.
-Примеры реализации ARAdapter и ProphetAdapter для интеграции старых моделей.
-
-Deprecated flow:
-  - fpforecast.models.ar.ModelWithMetaInfoAr
-  - fpforecast.models.prophet.ModelWithMetaInfoProphet
-  
-New flow:
-  - ARAdapter(BaseModel)
-  - ProphetAdapter(BaseModel)
+Адаптеры моделей прогнозирования поверх base_interface.BaseModel.
+Какой адаптер строится для какого model_type, задаёт MODEL_TYPES в model.py.
 """
 from datetime import datetime, timezone
 import logging
@@ -19,231 +11,138 @@ import pandas as pd
 import numpy as np
 
 from adapters.base_interface import BaseModel, PredictionInput, PredictionOutput
+from adapters.lgbm_features import MAX_LOOKBACK, make_features
 
 logger = logging.getLogger(__name__)
 
 
+def _history_and_horizon(input_data: PredictionInput) -> tuple:
+    """Return (history values, history timestamps ms, forecast timestamps ms) from the input."""
+    metadata = input_data.metadata or {}
+    values = np.asarray(input_data.features, dtype=float).reshape(-1)
+    history_ts = np.asarray(metadata.get("timestamps", []), dtype=np.int64).reshape(-1)
+    pred_ts = np.asarray(metadata.get("pred_timestamps", []), dtype=np.int64).reshape(-1)
+    if pred_ts.size == 0:
+        raise ValueError("pred_timestamps are required")
+    return values, history_ts, pred_ts
+
+
 class ARAdapter(BaseModel):
     """
-    Адаптер для модели авторегрессии (AR).
+    Autoregression fitted on the request's history.
 
-    Обеспечивает совместимость со старым интерфейсом ModelWithMetaInfoAr
-    через новый base_interface.
-
-    Пример использования:
-        model = ARAdapter(model_name="ar_model_v1")
-        prediction = model.predict(PredictionInput(features=[1, 2, 3, ...]))
+    y_t = c + a_1 y_{t-1} + ... + a_p y_{t-p}, coefficients by least squares,
+    forecast recursively for the requested horizon. The order p comes from
+    model_parameters.ar_order (default 24).
     """
 
-    def __init__(self, model_name: str = "ar_model", legacy_model: Optional[Any] = None):
-        """
-        Инициализация AR адаптера.
+    DEFAULT_ORDER = 24
 
-        Args:
-            model_name: Имя модели
-            legacy_model: Существующая ModelWithMetaInfoAr для обратной совместимости
-        """
+    def __init__(self, model_name: str = "ar_model", order: Optional[int] = None):
         super().__init__(model_name)
-        self.legacy_model = legacy_model
-        self.model = legacy_model if legacy_model is not None else self
-        self.W_past = getattr(legacy_model, 'W_past', 24) if legacy_model else 24
-        self.W_future = getattr(legacy_model, 'W_future', 12) if legacy_model else 12
+        self.order = int(order or self.DEFAULT_ORDER)
+        if self.order <= 0:
+            raise ValueError("ar_order must be greater than 0")
+        self.model = self
 
     def load(self) -> None:
-        """Mark adapter as loaded for the simplified adapter flow."""
-        self.model = self.legacy_model if self.legacy_model is not None else self
+        """Nothing to load: the model is fitted per request."""
 
     def predict(self, input_data: PredictionInput) -> PredictionOutput:
-        """
-        Выполнить прогноз используя AR модель.
-
-        Args:
-            input_data: PredictionInput с features (исторические значения)
-
-        Returns:
-            PredictionOutput с predictions и метаданными
-        """
         self.validate_input(input_data)
+        y = np.asarray(input_data.features, dtype=float).reshape(-1)
+        horizon = int((input_data.metadata or {}).get("output_range") or 1)
+        p = self.order
 
-        try:
-            if self.legacy_model is not None:
-                # Использование старой модели через адаптер
-                y_pred, is_matching = self._predict_with_legacy_model(input_data)
-            else:
-                # Простой AR прогноз (placeholder для демонстрации)
-                y_pred = self._predict_ar_simple(input_data)
-                is_matching = True
+        if np.isnan(y).any():
+            raise ValueError("AR history contains NaN")
+        if y.size < 3 * p:
+            raise ValueError(f"AR({p}) needs at least {3 * p} history points, got {y.size}")
 
-            logger.info(f"AR prediction: {len(y_pred)} values, matching={is_matching}")
+        # Rows: [1, y_{t-1}, ..., y_{t-p}] -> y_t
+        lags = np.column_stack([y[p - k:y.size - k] for k in range(1, p + 1)])
+        design = np.column_stack([np.ones(len(lags)), lags])
+        coef, *_ = np.linalg.lstsq(design, y[p:], rcond=None)
 
-            return PredictionOutput(
-                predictions=y_pred.tolist(),
-                metadata={
-                    "is_matching": is_matching,
-                    "w_past": self.W_past,
-                    "w_future": self.W_future,
-                    "model_type": "autoregression"
-                }
-            )
-        except Exception as e:
-            logger.error(f"AR prediction failed: {e}")
-            raise ValueError(f"AR prediction error: {str(e)}")
+        window = list(y[-p:][::-1])  # most recent first
+        forecast = []
+        for _ in range(horizon):
+            value = float(coef[0] + np.dot(coef[1:], window))
+            forecast.append(value)
+            window = [value] + window[:-1]
 
-    def train(self, train_data: List[float], timestamps: Optional[List[str]] = None) -> None:
-        """
-        Подготовка AR модели к использованию.
-
-        Args:
-            train_data: Исторические данные для обучения
-            timestamps: Опциональные метки времени
-        """
-        if not train_data or len(train_data) < self.W_past + self.W_future:
-            raise ValueError(f"Need at least {self.W_past + self.W_future} data points")
-
-        logger.info(f"AR model prepared with {len(train_data)} data points")
-
-    def _predict_with_legacy_model(self, input_data: PredictionInput) -> tuple:
-        """Использование старой ModelWithMetaInfoAr через адаптер."""
-        try:
-            # Конвертация в формат старой модели
-            df = pd.DataFrame({"value": input_data.features})
-
-            # Вызов старой модели
-            _, y_pred, is_matching = self.legacy_model.predict(df)
-            y_pred = np.asarray(y_pred).reshape(-1)
-
-            return y_pred, is_matching
-        except Exception as e:
-            logger.error(f"Legacy AR model failed: {e}")
-            raise
-
-    def _predict_ar_simple(self, input_data: PredictionInput) -> np.ndarray:
-        """Простой AR прогноз (демонстрация)."""
-        features = np.asarray(input_data.features)
-
-        # Простая AR(1) модель: y_t = 0.8 * y_{t-1}
-        if len(features) > 0:
-            last_value = features[-1]
-            predictions = np.full(self.W_future, last_value * 0.8)
-        else:
-            predictions = np.full(self.W_future, np.nan)
-
-        return predictions
+        return PredictionOutput(
+            predictions=forecast,
+            metadata={"model_type": "autoregression", "order": p},
+        )
 
 
 class ProphetAdapter(BaseModel):
     """
-    Адаптер для Facebook Prophet модели.
-    
-    Обеспечивает совместимость со старым интерфейсом ModelWithMetaInfoProphet
-    через новый base_interface.
-    
-    Пример использования:
-        model = ProphetAdapter(model_name="prophet_v1", legacy_model=prophet_instance)
-        prediction = model.predict(PredictionInput(features=[1, 2, 3, ...]))
+    Prophet forecast at the server's forecast timestamps.
+
+    With a fitted model (bundle/model/prophet_model.json) it only predicts.
+    Without one (online flow, or prophet as a fallback) it fits a new Prophet
+    on the request's history every time: a fitted Prophet cannot be refitted.
+
+    Bundle models were trained on naive UTC timestamps, so ``ds`` is naive UTC.
     """
-    
-    def __init__(self, model_name: str = "prophet_model", legacy_model: Optional[Any] = None):
-        """
-        Инициализация Prophet адаптера.
-        
-        Args:
-            model_name: Имя модели
-            legacy_model: Существующая Prophet модель для обратной совместимости
-        """
+
+    # Seasonality of the online Prophet by step (ms).
+    ONLINE_SEASONALITY = {
+        2592000000: {"daily_seasonality": False, "weekly_seasonality": False, "yearly_seasonality": True},
+        86400000: {"daily_seasonality": True, "weekly_seasonality": True, "yearly_seasonality": False},
+        3600000: {"daily_seasonality": True, "weekly_seasonality": False, "yearly_seasonality": False},
+    }
+    ONLINE_PARAMS = {
+        "changepoint_prior_scale": 0.1,
+        "changepoint_range": 0.9,
+        "growth": "flat",
+        "n_changepoints": 5,
+        "seasonality_mode": "multiplicative",
+        "seasonality_prior_scale": 30.0,
+    }
+
+    def __init__(self, model_name: str = "prophet_model", fitted_model: Optional[Any] = None):
         super().__init__(model_name)
-        self.legacy_model = legacy_model
-        self.model = legacy_model if legacy_model is not None else self
-        self.forecast_periods = 12
+        self.fitted_model = fitted_model
+        self.model = self
 
     def load(self) -> None:
-        """Mark adapter as loaded for the simplified adapter flow."""
-        self.model = self.legacy_model if self.legacy_model is not None else self
-    
-    def predict(self, input_data: PredictionInput) -> PredictionOutput:
-        """
-        Выполнить прогноз используя Prophet модель.
-        
-        Args:
-            input_data: PredictionInput с features (исторические значения)
-            
-        Returns:
-            PredictionOutput с predictions и метаданными
-        """
-        self.validate_input(input_data)
+        """The fitted model, if any, is loaded by init_model."""
 
-        requested_output_range = self.forecast_periods
-        if input_data.metadata:
-            requested_output_range = int(input_data.metadata.get("output_range", self.forecast_periods))
-        self.forecast_periods = max(requested_output_range, 1)
-        
-        try:
-            if self.legacy_model is not None:
-                # Использование старой Prophet модели через адаптер
-                y_pred = self._predict_with_legacy_prophet(input_data)
-            else:
-                # Простой Prophet прогноз (placeholder)
-                y_pred = self._predict_prophet_simple(input_data)
-            
-            logger.info(f"Prophet prediction: {len(y_pred)} values")
-            
-            return PredictionOutput(
-                predictions=y_pred.tolist(),
-                metadata={
-                    "forecast_periods": self.forecast_periods,
-                    "model_type": "prophet"
-                }
-            )
-        except Exception as e:
-            logger.error(f"Prophet prediction failed: {e}")
-            raise ValueError(f"Prophet prediction error: {str(e)}")
-    
-    def train(self, train_data: List[float], timestamps: Optional[List[str]] = None) -> None:
-        """
-        Подготовка Prophet модели к использованию.
-        
-        Args:
-            train_data: Исторические данные для обучения
-            timestamps: Опциональные метки времени
-        """
-        if not train_data or len(train_data) < 10:
-            raise ValueError("Prophet requires at least 10 data points")
-        
-        logger.info(f"Prophet model prepared with {len(train_data)} data points")
-    
-    def _predict_with_legacy_prophet(self, input_data: PredictionInput) -> np.ndarray:
-        """Использование старой Prophet модели через адаптер."""
-        try:
-            # Создание future DataFrame
-            future = pd.DataFrame({
-                "ds": pd.date_range(periods=self.forecast_periods, freq="D")
-            })
-            
-            # Вызов старой Prophet модели
-            forecast = self.legacy_model.predict(future)
-            y_pred = forecast["yhat"].values[:self.forecast_periods]
-            
-            return y_pred
-        except Exception as e:
-            logger.error(f"Legacy Prophet model failed: {e}")
-            raise
-    
-    def _predict_prophet_simple(self, input_data: PredictionInput) -> np.ndarray:
-        """Простой Prophet-подобный прогноз (демонстрация)."""
-        features = np.asarray(input_data.features)
-        
-        # Простой тренд: линейная регрессия
-        if len(features) > 1:
-            x = np.arange(len(features))
-            z = np.polyfit(x, features, 1)
-            p = np.poly1d(z)
-            
-            future_x = np.arange(len(features), len(features) + self.forecast_periods)
-            predictions = p(future_x)
-        else:
-            predictions = np.full(self.forecast_periods, features[0] if len(features) > 0 else 0)
-        
-        return predictions
+    @staticmethod
+    def _to_ds(timestamps_ms: np.ndarray) -> pd.Series:
+        return pd.Series(pd.to_datetime(timestamps_ms, unit="ms"))
+
+    def _fit_online(self, values: np.ndarray, history_ts: np.ndarray, step: Optional[int]) -> Any:
+        from prophet import Prophet
+
+        if history_ts.size != values.size:
+            raise ValueError("history timestamps do not match history values")
+        frame = pd.DataFrame({"ds": self._to_ds(history_ts), "y": values}).dropna()
+        if len(frame) < 2:
+            raise ValueError("Prophet needs at least 2 non-NaN history points")
+
+        logging.getLogger("cmdstanpy").setLevel(logging.WARNING)
+        model = Prophet(**self.ONLINE_PARAMS, **self.ONLINE_SEASONALITY.get(step, {}))
+        model.fit(frame)
+        return model
+
+    def predict(self, input_data: PredictionInput) -> PredictionOutput:
+        self.validate_input(input_data)
+        values, history_ts, pred_ts = _history_and_horizon(input_data)
+
+        model = self.fitted_model
+        if model is None:
+            step = (input_data.metadata or {}).get("step")
+            model = self._fit_online(values, history_ts, int(step) if step else None)
+
+        forecast = model.predict(pd.DataFrame({"ds": self._to_ds(pred_ts)}))
+        return PredictionOutput(
+            predictions=forecast["yhat"].to_numpy(dtype=float).tolist(),
+            metadata={"model_type": "prophet", "online": self.fitted_model is None},
+        )
 
 
 class XGBoostAdapter(BaseModel):
@@ -668,7 +567,7 @@ class LinearRegressionAdapter(BaseModel):
     ``n_features_in_ - 4``; при отсутствии атрибута берутся все исторические значения.
 
     Если модель не загружена, используется линейный тренд по последним точкам истории
-    (простой fallback, аналогичный ``_predict_prophet_simple``).
+    (простой fallback).
 
     Пример cache_config.json::
 
@@ -1110,6 +1009,161 @@ class WindAdapter(BaseModel):
     def train(self, train_data: List[float], timestamps: Optional[List[str]] = None) -> None:
         """Wind models are trained offline in notebooks; this is a no-op."""
         logger.info("WindAdapter: training is offline-only (%d pts provided)", len(train_data))
+
+
+class LGBMForecastAdapter(BaseModel):
+    """
+    Адаптер модели ``lgbm_forecast`` (пайплайн ``lgbm_forecast/src/pipeline.py``).
+
+    Файл ``bundle/model/lgbm_model.pkl`` — pickle-словарь ``{"model", "features"}``
+    с опциональным ключом ``timezone`` (по умолчанию ``Asia/Qyzylorda``).
+
+    Модель одношаговая и использует ``lag_1h``, поэтому горизонт строится
+    рекурсивно: прогноз часа t попадает в историю для часа t+1. Прогнозируются
+    часы после последнего наблюдения, их метки возвращаются в
+    ``PredictionOutput.metadata["timestamps"]``.
+
+    Температура: наблюдения из ``metadata["temperature_history"]`` (пары
+    ``[timestamp_ms, value]``), для остальных часов ``metadata["weather_data"]``.
+    Модель обучена на строках без пропусков, поэтому NaN в признаках — ошибка.
+    """
+
+    DEFAULT_TIMEZONE = "Asia/Qyzylorda"
+    STEP_MS = 3_600_000
+    # Same limit as the temperature interpolation in the training pipeline.
+    MAX_TEMPERATURE_GAP = 5
+
+    def __init__(self, bundle: Dict[str, Any], model_name: str = "lgbm_forecast_model"):
+        super().__init__(model_name)
+        if not isinstance(bundle, dict) or "model" not in bundle or not bundle.get("features"):
+            raise ValueError("lgbm_forecast bundle must be a dict with 'model' and 'features'")
+
+        self.model = bundle["model"]
+        self.feature_names: List[str] = list(bundle["features"])
+        self.timezone = str(bundle.get("timezone") or self.DEFAULT_TIMEZONE)
+
+        # Several worker processes share the host; keep each prediction single-threaded.
+        if hasattr(self.model, "set_params"):
+            self.model.set_params(n_jobs=1)
+
+        # Fail at load time if the model expects features the server cannot build.
+        probe = make_features(pd.DataFrame({
+            "datetime": pd.date_range("2026-01-01", periods=2, freq="h"),
+            "y": [0.0, 0.0],
+            "temp": [0.0, 0.0],
+        }))
+        unknown = sorted(set(self.feature_names) - set(probe.columns))
+        if unknown:
+            raise ValueError(f"lgbm_forecast bundle uses unsupported features: {unknown}")
+
+    def load(self) -> None:
+        """The bundle is loaded by init_model before the adapter is created."""
+
+    @staticmethod
+    def _forecast_temperature(weather_data: Any) -> Dict[int, float]:
+        """
+        Map hour start (epoch ms) to forecast temperature.
+
+        Entries are matched by their ``time``/``timestamp``/``datetime`` field
+        (naive values are read as UTC). An entry without one is taken to be
+        hour ``i`` counting from the current hour.
+        """
+        hourly = weather_data.get("hourly") if isinstance(weather_data, dict) else None
+        if not isinstance(hourly, list):
+            return {}
+
+        current_hour = pd.Timestamp.now(tz="UTC").floor("h")
+        result: Dict[int, float] = {}
+        for index, entry in enumerate(hourly):
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("temperature", entry.get("temperature_2m"))
+            if value is None:
+                continue
+
+            raw_time = entry.get("time") or entry.get("timestamp") or entry.get("datetime")
+            if raw_time is None:
+                moment = current_hour + pd.Timedelta(hours=index)
+            elif isinstance(raw_time, (int, float)):
+                unit = "ms" if raw_time > 1e11 else "s"
+                moment = pd.to_datetime(raw_time, unit=unit, utc=True)
+            else:
+                moment = pd.to_datetime(raw_time, utc=True)
+
+            result[int(moment.floor("h").timestamp() * 1000)] = float(value)
+
+        return result
+
+    def _temperature_series(self, grid: np.ndarray, metadata: Dict[str, Any]) -> np.ndarray:
+        """Temperature for every grid hour; observations override the forecast."""
+        by_hour = self._forecast_temperature(metadata.get("weather_data"))
+        for ts, value in metadata.get("temperature_history") or []:
+            if value is not None and not np.isnan(value):
+                by_hour[int(ts)] = float(value)
+
+        series = pd.Series([by_hour.get(int(ts), np.nan) for ts in grid], dtype=float)
+        return series.interpolate(limit=self.MAX_TEMPERATURE_GAP, limit_area="inside").to_numpy()
+
+    def predict(self, input_data: PredictionInput) -> PredictionOutput:
+        """Forecast ``output_range`` hours following the last observation."""
+        self.validate_input(input_data)
+        metadata = input_data.metadata or {}
+        step_ms = int(metadata.get("step", self.STEP_MS))
+        if step_ms != self.STEP_MS:
+            raise ValueError(f"lgbm_forecast supports only hourly step, got {step_ms} ms")
+        output_range = int(metadata.get("output_range", 24))
+
+        values = np.asarray(input_data.features, dtype=float).reshape(-1)
+        timestamps = metadata.get("timestamps")
+        if timestamps is None or len(timestamps) != len(values):
+            raise ValueError("lgbm_forecast requires one timestamp per history value")
+
+        history = pd.Series(values, index=np.asarray(timestamps, dtype=np.int64))
+        history = history[~history.index.duplicated(keep="last")].sort_index()
+
+        # Trailing gaps are not observations; they get forecast like any other hour.
+        last_valid = history.last_valid_index()
+        if last_valid is None:
+            raise ValueError("lgbm_forecast: history contains no observations")
+        history = history.loc[history.first_valid_index():last_valid]
+
+        # Lags are positional, so the history must be a gap-free hourly grid.
+        history = history.reindex(
+            np.arange(history.index[0], history.index[-1] + step_ms, step_ms, dtype=np.int64)
+        ).interpolate(limit_area="inside")
+        if len(history) < MAX_LOOKBACK:
+            raise ValueError(
+                f"lgbm_forecast needs at least {MAX_LOOKBACK} hours of history, "
+                f"got {len(history)}; increase input_range"
+            )
+
+        targets = history.index[-1] + step_ms * np.arange(1, output_range + 1, dtype=np.int64)
+        grid = np.concatenate([history.index.to_numpy(dtype=np.int64), targets])
+
+        frame = pd.DataFrame({
+            "datetime": pd.to_datetime(grid, unit="ms", utc=True)
+            .tz_convert(self.timezone)
+            .tz_localize(None),
+            "y": np.concatenate([history.to_numpy(dtype=float), np.full(output_range, np.nan)]),
+            "temp": self._temperature_series(grid, metadata),
+        })
+
+        y_column = frame.columns.get_loc("y")
+        for position in range(len(history), len(frame)):
+            window = frame.iloc[position - MAX_LOOKBACK:position + 1]
+            row = make_features(window)[self.feature_names].iloc[[-1]]
+            missing = row.columns[row.isna().iloc[0]].tolist()
+            if missing:
+                raise ValueError(
+                    f"lgbm_forecast: features {missing} are empty for hour {int(grid[position])}; "
+                    "check history and temperature coverage"
+                )
+            frame.iloc[position, y_column] = float(self.model.predict(row)[0])
+
+        return PredictionOutput(
+            predictions=frame["y"].iloc[len(history):].tolist(),
+            metadata={"model_type": "lgbm_forecast", "timestamps": targets.tolist()},
+        )
 
 
 class NaiveAdapter(BaseModel):

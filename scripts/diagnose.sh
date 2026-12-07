@@ -234,7 +234,7 @@ run_cmd "docker-compose exec -T models_models mount | grep -E '/workspace|/model
 
 info "Checking accessible directories in container..."
 run_cmd "docker-compose exec -T models_models ls -la /workspace/server/ 2>/dev/null || echo 'Directory not accessible'"
-run_cmd "docker-compose exec -T models_models ls -la /workspace/lib/ 2>/dev/null || echo 'Directory not accessible'"
+run_cmd "docker-compose exec -T models_models ls -la /workspace/server/lib/ 2>/dev/null || echo 'Directory not accessible'"
 run_cmd "docker-compose exec -T models_models ls -la /models/ 2>/dev/null || echo 'Directory not accessible'"
 
 # ============================================================================

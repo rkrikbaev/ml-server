@@ -1,0 +1,45 @@
+version: "3.9"
+
+x-lgbm-base: &lgbm-base
+  build:
+    context: .
+    dockerfile: Dockerfile
+  volumes:
+    - ./data:/app/data       # входные CSV + кэш погоды
+    - ./models:/app/models   # обученные модели (.pkl)
+  environment:
+    - PYTHONUNBUFFERED=1
+
+services:
+
+  # ── Обучение ─────────────────────────────────────────────────────────────────
+  train:
+    <<: *lgbm-base
+    profiles: [train]
+    command:
+      - train
+      - --input
+      - data/${INPUT_FILE:-archives.csv}
+      - --model
+      - models/${MODEL_FILE:-lgbm.pkl}
+      - --weather-points
+      - data/${POINTS_FILE:-weather_points.json}
+      - --cutoff
+      - "${CUTOFF:-2026-10-01}"
+      - --weather-cache
+      - data/weather_cache.json
+
+  # ── Инференс ─────────────────────────────────────────────────────────────────
+  predict:
+    <<: *lgbm-base
+    profiles: [predict]
+    command:
+      - predict
+      - --input
+      - data/${INPUT_FILE:-archives.csv}
+      - --model
+      - models/${MODEL_FILE:-lgbm.pkl}
+      - --output
+      - data/${OUTPUT_FILE:-predictions.csv}
+      - --weather-cache
+      - data/weather_cache.json

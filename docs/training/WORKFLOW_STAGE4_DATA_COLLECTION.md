@@ -90,6 +90,9 @@ Window logic in `HistoricalDataClient.build_request(...)`:
 - `from` = `to - history_points * step`
 - `history_points = input_range` if `input_range > 0`, else `output_range`
 
+SCADA may return slots at or after the current UTC hour (plans, placeholders, the unfinished hour).
+They are not observations: the client drops them before interpolation.
+
 Validation:
 
 - `archives` must be non-empty

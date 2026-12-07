@@ -1,4 +1,4 @@
-.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down
+.PHONY: help setup-test clean-test test mlflow-ui smoke-positive smoke-negative wait-api ml-model-status smoke-api train-xgb notebook-up notebook-logs notebook-down test-kit test-kit-up test-kit-check test-kit-down real-kit real-up real-backtest real-down
 
 MODEL_SERVICE ?= model-server
 PREDICT_URL ?= http://localhost:8030/predict
@@ -12,6 +12,12 @@ PREDICT_OBJECT_REF ?= /root/FP/PROJECT/AKMOLA/@regions/KOKSHETAU/Load/P_load/arc
 PREDICT_CONFIG_FILE ?= $(PREDICT_MODELS_DIR)/$(PREDICT_MODEL_ID)/$(PREDICT_MODEL_RUN_ID)/bundle/configuration/cache_config.json
 PREDICT_MAX_ATTEMPTS ?= 30
 PREDICT_POLL_INTERVAL ?= 1
+TEST_KIT_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.test.yml
+REAL_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.real.yml
+REAL_CSV ?=
+REAL_TZ_OFFSET ?= 5
+REAL_WEEKS ?= 14
+PYTHON ?= python3
 
 help:
 	@echo "🚀 ML-Server Test Environment Management"
@@ -37,6 +43,14 @@ help:
 	@echo "  make notebook-up     - Start Jupyter Notebook Server service"
 	@echo "  make notebook-logs   - Show Jupyter Notebook Server logs"
 	@echo "  make notebook-down   - Stop Jupyter Notebook Server service"
+	@echo "  make test-kit        - Build test bundles in .test_kit/ (inside the server image)"
+	@echo "  make test-kit-up     - Start redis + model-server on the test bundles and SCADA stub"
+	@echo "  make test-kit-check  - Run /predict -> /tasks for every test model"
+	@echo "  make test-kit-down   - Stop the test kit containers"
+	@echo "  make real-kit REAL_CSV=path.csv - Build backtest bundles from a real series (datetime;value)"
+	@echo "  make real-up         - Start redis, fake SCADA and model-server on the real series"
+	@echo "  make real-backtest   - Weekly cutoffs, 24 h forecasts vs actuals -> .test_kit_real/report/"
+	@echo "  make real-down       - Stop the real-data containers"
 
 setup-test:
 	@echo "⚙️  Setting up test environment..."
@@ -195,6 +209,42 @@ notebook-logs:
 notebook-down:
 	@echo "🛑 Stopping Jupyter Notebook Server..."
 	@docker compose stop jupyter-notebook-server
+
+# --- Test kit (docs/TEST_KIT.md) ---
+test-kit:
+	@mkdir -p .test_kit
+	@docker compose run --rm --no-deps \
+		-v "$(CURDIR)/scripts:/workspace/scripts:ro" \
+		-v "$(CURDIR)/.test_kit:/out" \
+		model-server python /workspace/scripts/make_test_kit.py /out
+
+test-kit-up:
+	@$(TEST_KIT_COMPOSE) up -d redis model-server
+
+test-kit-check:
+	@scripts/check_test_kit.sh
+
+test-kit-down:
+	@$(TEST_KIT_COMPOSE) stop model-server redis
+
+# --- Real-data backtest (docs/TEST_KIT.md) ---
+real-kit:
+	@test -n "$(REAL_CSV)" || { echo "Set REAL_CSV=path/to/series.csv"; exit 1; }
+	@mkdir -p .test_kit_real && cp "$(REAL_CSV)" .test_kit_real/real.csv
+	@docker compose run --rm --no-deps \
+		-v "$(CURDIR)/scripts:/workspace/scripts:ro" \
+		-v "$(CURDIR)/lgbm_forecast:/workspace/lgbm_forecast:ro" \
+		-v "$(CURDIR)/.test_kit_real:/out" \
+		model-server python /workspace/scripts/make_real_kit.py /out/real.csv /out --tz-offset-hours $(REAL_TZ_OFFSET) $(REAL_KIT_ARGS)
+
+real-up:
+	@REAL_TZ_OFFSET=$(REAL_TZ_OFFSET) $(REAL_COMPOSE) up -d redis fake-scada model-server
+
+real-backtest:
+	@$(PYTHON) scripts/backtest_real.py --kit .test_kit_real --weeks $(REAL_WEEKS)
+
+real-down:
+	@$(REAL_COMPOSE) stop model-server fake-scada redis
 
 .env.test:
 	@cp .env.test .env.test.bak 2>/dev/null || true
