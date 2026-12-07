@@ -149,6 +149,7 @@ make real-down
 | `none` | онлайн-Prophet, обучается на 336 ч истории каждого запроса |
 | `real_ar` | AR(24) на 336 ч истории |
 | `real_naive` | повтор истории |
+| `real_lgbm` | `lgbm_forecast`, обучен пайплайном `lgbm_forecast/src/pipeline.py` на данных до `train_until`; последние 4 недели из них идут на раннюю остановку |
 | `ref_day`, `ref_week` | эталоны без сервера: значение сутки и неделю назад |
 
 - Точки отсечения идут с шагом 7 суток назад от текущего часа (`REAL_WEEKS`, по умолчанию 14),
@@ -159,3 +160,40 @@ make real-down
   Если нет, значит, метки прогноза сдвинуты.
 - Порт фейкового SCADA на хосте — `FAKE_SCADA_PORT` (по умолчанию 7081),
   `curl localhost:7081/state` показывает текущую точку отсечения.
+
+### `real_lgbm` и температура
+
+- Температуру для обучения `make real-kit` берёт из архива Open-Meteo по точкам
+  `lgbm_forecast/data/weather_points.json`. Интернет нужен при первой сборке, дальше используется
+  `.test_kit_real/weather_cache.json`. Если архив недоступен, набор собирается без `real_lgbm`.
+  Собрать без него намеренно: `make real-kit REAL_CSV=... REAL_KIT_ARGS=--skip-lgbm`.
+- Тот же ряд температуры (`.test_kit_real/temperature.csv`) фейковый SCADA отдаёт серверу со сдвигом:
+  как архив источника `temperature` и как прогноз источника `weather`.
+- Прогноз погоды здесь — записанная температура, а не прогноз, сделанный в момент отсечения.
+  В работе ошибка `lgbm_forecast` будет больше на величину ошибки прогноза погоды.
+- Для всех `weather_points` отдаётся один и тот же ряд (уже усреднённый по региону),
+  так что веса точек этот тест не проверяет.
+
+### Без Docker (Mac на Apple Silicon)
+
+Образ сервера собран под amd64. Под Rosetta импорт `scikit-learn` не завершается, поэтому
+`real_lgbm` в Docker на таком Mac не соберётся и не загрузится. Остальные модели работают.
+Чтобы прогнать и `real_lgbm`, запустите сервер без Docker; нужны зависимости из `requirements.txt`
+и Redis на `localhost:6379` (`docker compose up -d redis`).
+
+```bash
+python scripts/make_real_kit.py /path/to/archives.csv .test_kit_real --scada-url http://127.0.0.1:7081
+```
+
+```bash
+python scripts/fake_scada.py --csv .test_kit_real/real.csv --temperature-csv .test_kit_real/temperature.csv --port 7081
+```
+
+```bash
+export PYTHONPATH=./src MODEL_REGISTRY_CACHE_DIR=$PWD/.test_kit_real/cache MODELS_PATH=$PWD/.test_kit_real/models MLFLOW_TRACKING_URI=http://127.0.0.1:9 MLFLOW_HTTP_REQUEST_MAX_RETRIES=0 REDIS_URL=redis://localhost:6379/0
+```
+
+С этими переменными в двух терминалах запустить `taskiq worker api.broker:broker` и
+`python -m uvicorn api.server:app --port 8030`, затем `python scripts/backtest_real.py`.
+Набор, собранный с `--scada-url http://127.0.0.1:7081`, для Docker не подходит:
+перед `make real-up` пересоберите его через `make real-kit`.

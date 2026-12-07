@@ -31,6 +31,7 @@ MODELS = {
     "none": "prophet онлайн",
     "real_ar": "ar",
     "real_naive": "naive",
+    "real_lgbm": "lgbm_forecast",
 }
 REFERENCES = {"ref_day": ("сутки назад", 24), "ref_week": ("неделю назад", 168)}
 OBJECT_REF = "/root/FP/PROJECT/REAL/load"
@@ -136,6 +137,7 @@ def main() -> None:
     kit = Path(args.kit)
     info = json.loads((kit / "kit.json").read_text())
     tz_offset_ms = int(info["tz_offset_hours"] * HOUR_MS)
+    models = {key: label for key, label in MODELS.items() if key in info.get("models", MODELS)}
     timestamps, values = load_series(str(kit / "real.csv"), info["tz_offset_hours"])
     actual = dict(zip(timestamps, values))
     train_until_ms = int(datetime.fromisoformat(info["train_until_utc"]).replace(tzinfo=timezone.utc).timestamp() * 1000)
@@ -158,7 +160,7 @@ def main() -> None:
     for cutoff in cutoffs:
         http_json(f"{args.scada_url}/cutoff", {"cutoff_ms": cutoff})
         line = [f"cutoff {iso(cutoff)} UTC:"]
-        for model in MODELS:
+        for model in models:
             result = forecast(args.base_url, model, args.poll_s)
             output = (result.get("data") or {}).get("output") or []
             if result.get("status") != 200 or not output:
@@ -166,12 +168,16 @@ def main() -> None:
                 line.append(f"{model}=FAIL({result.get('status')})")
                 continue
             shift = http_json(f"{args.scada_url}/state")["last_shift_ms"]
+            compared = 0
             for h, (ts, value, _) in enumerate(output, start=1):
                 real_ts = int(ts) - shift
                 if value is not None and real_ts in actual:
+                    compared += 1
                     rows.append({"cutoff_ms": cutoff, "model": model, "h": h, "ts_ms": real_ts,
                                  "forecast": float(value), "actual": actual[real_ts]})
-            line.append(f"{model}=ok")
+            if not compared:
+                failures.append((iso(cutoff), model, 200, "в ответе нет значений, сравнимых с фактом"))
+            line.append(f"{model}=ok({compared})")
         for key, (_, lag) in REFERENCES.items():
             for h in range(1, 25):
                 ts = cutoff + (h - 1) * HOUR_MS
@@ -189,7 +195,7 @@ def main() -> None:
         for r in rows:
             writer.writerow([iso(r["cutoff_ms"]), r["model"], r["h"], iso(r["ts_ms"]), round(r["forecast"], 4), r["actual"]])
 
-    names = {**MODELS, **{k: v[0] for k, v in REFERENCES.items()}}
+    names = {**models, **{k: v[0] for k, v in REFERENCES.items()}}
     table = []
     for key, label in names.items():
         sel = [r for r in rows if r["model"] == key]
@@ -205,6 +211,10 @@ def main() -> None:
         f"- Ряд: {info['points']} часовых точек, {info['series_first_utc']} .. {info['series_last_utc']} UTC "
         f"(метки файла приняты как UTC{info['tz_offset_hours']:+g}).",
         f"- `real_prophet` обучен на данных до {info['train_until_utc']} UTC; все точки отсечения позже.",
+        *([f"- `real_lgbm` обучен пайплайном `lgbm_forecast` на тех же данных до {info['train_until_utc']} UTC. "
+           "Температура взята из архива Open-Meteo, в том числе на часы прогноза: "
+           "это записанная температура, а не прогноз погоды на момент отсечения."]
+          if "real_lgbm" in models else []),
         f"- Точек отсечения: {len(cutoffs)}, с {iso(cutoffs[0])} по {iso(cutoffs[-1])} UTC, шаг 7 суток; "
         "горизонт 24 ч, история 336 ч.",
         "- Модели работали через сервер (`/predict` → `/tasks`), историю отдавал фейковый SCADA.",

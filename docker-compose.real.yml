@@ -16,7 +16,7 @@ services:
     platform: linux/amd64
     image: fpcloud/ml:1.0.0
     container_name: fake_scada
-    command: python -u /workspace/scripts/fake_scada.py --csv /data/real.csv --tz-offset-hours ${REAL_TZ_OFFSET:-5} --port 7080
+    command: python -u /workspace/scripts/fake_scada.py --csv /data/real.csv --temperature-csv /data/temperature.csv --tz-offset-hours ${REAL_TZ_OFFSET:-5} --port 7080
     volumes:
       - "./scripts:/workspace/scripts:ro"
       - "./.test_kit_real:/data:ro"

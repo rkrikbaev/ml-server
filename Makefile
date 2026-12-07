@@ -233,8 +233,9 @@ real-kit:
 	@mkdir -p .test_kit_real && cp "$(REAL_CSV)" .test_kit_real/real.csv
 	@docker compose run --rm --no-deps \
 		-v "$(CURDIR)/scripts:/workspace/scripts:ro" \
+		-v "$(CURDIR)/lgbm_forecast:/workspace/lgbm_forecast:ro" \
 		-v "$(CURDIR)/.test_kit_real:/out" \
-		model-server python /workspace/scripts/make_real_kit.py /out/real.csv /out --tz-offset-hours $(REAL_TZ_OFFSET)
+		model-server python /workspace/scripts/make_real_kit.py /out/real.csv /out --tz-offset-hours $(REAL_TZ_OFFSET) $(REAL_KIT_ARGS)
 
 real-up:
 	@REAL_TZ_OFFSET=$(REAL_TZ_OFFSET) $(REAL_COMPOSE) up -d redis fake-scada model-server
